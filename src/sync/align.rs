@@ -327,6 +327,52 @@ pub fn locate(reference: &Features, query: &Features) -> Option<Located> {
     Matcher::new(reference, query.frames).locate(query)
 }
 
+/// Matchers kept across ticks; each holds its reference so the pointer key stays valid.
+#[derive(Default)]
+pub struct MatcherCache {
+    entries: Vec<(Arc<Features>, Matcher)>,
+}
+
+impl MatcherCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn locate(&mut self, reference: &Arc<Features>, query: &Features) -> Option<Located> {
+        self.matcher(reference, query).locate(query)
+    }
+
+    pub fn retain(&mut self, references: &[Arc<Features>]) {
+        self.entries
+            .retain(|(kept, _)| references.iter().any(|r| Arc::ptr_eq(kept, r)));
+    }
+
+    fn matcher(&mut self, reference: &Arc<Features>, query: &Features) -> &Matcher {
+        let found = self
+            .entries
+            .iter()
+            .position(|(kept, matcher)| Arc::ptr_eq(kept, reference) && matcher.fits(query));
+        let index = found.unwrap_or_else(|| self.rebuild(reference, query));
+        &self.entries[index].1
+    }
+
+    fn rebuild(&mut self, reference: &Arc<Features>, query: &Features) -> usize {
+        self.entries
+            .retain(|(kept, _)| !Arc::ptr_eq(kept, reference));
+        let matcher = Matcher::new(reference, query.frames);
+        self.entries.push((Arc::clone(reference), matcher));
+        self.entries.len() - 1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -508,6 +554,42 @@ mod tests {
         assert!((longer.data[5 * BANDS] - 3.0).abs() < 1e-6);
         assert!((longer.data[BANDS] - 0.6).abs() < 1e-5);
         assert_eq!(stretch(&query, 1.0).data, query.data);
+    }
+
+    #[test]
+    fn matcher_cache_keeps_one_matcher_per_reference_and_evicts_unloaded_ones() {
+        let signal = click_train(30.0);
+        let first = Arc::new(features(&signal));
+        let second = Arc::new(features(&signal));
+        let short = features(slice_secs(&signal, START_FRAME / 2, 3.0));
+        let long = features(slice_secs(&signal, START_FRAME / 2, 6.0));
+        let mut cache = MatcherCache::new();
+        assert!(cache.locate(&first, &long).is_some());
+        assert!(cache.locate(&first, &short).is_some());
+        assert_eq!(cache.len(), 1);
+        assert!(cache.locate(&second, &short).is_some());
+        assert_eq!(cache.len(), 2);
+        cache.retain(&[Arc::clone(&second)]);
+        assert_eq!(cache.len(), 1);
+        cache.retain(&[]);
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn matcher_cache_rebuilds_for_a_longer_query() {
+        let signal = click_train(30.0);
+        let reference = Arc::new(features(&signal));
+        let short = features(slice_secs(&signal, START_FRAME / 2, 3.0));
+        let long = features(slice_secs(&signal, START_FRAME / 2, 6.0));
+        let mut cache = MatcherCache::new();
+        cache.locate(&reference, &short);
+        let found = cache.locate(&reference, &long).expect("located");
+        assert_eq!(cache.len(), 1);
+        assert!(
+            (found.pos - start_secs() / 2.0).abs() < 0.03,
+            "pos {}",
+            found.pos
+        );
     }
 
     #[test]

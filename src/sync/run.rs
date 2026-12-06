@@ -1,8 +1,9 @@
-use super::align::{locate, Located};
+use super::align::{Located, MatcherCache};
 use super::capture::{lock_ring, mono_now, open_input, Ring, RING_SECS};
 use super::decks::{spawn_deck_listener, Decks};
 use super::features::{features, Features};
 use super::reference::RefStore;
+use super::status::{describe, DeckStatus, StatusLine, Tick};
 use super::tracker::{Observation, Tracker, Verdict};
 use crate::{osc, output};
 use anyhow::{bail, Result};
@@ -76,9 +77,29 @@ pub struct SyncSend {
     pub query_start: f64,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeckLine {
+    pub preset: String,
+    pub video_id: String,
+    pub line: StatusLine,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct TickOutcome {
+    pub sends: Vec<SyncSend>,
+    pub lines: Vec<DeckLine>,
+}
+
+#[derive(Default)]
+pub struct DeckEntry {
+    video_id: String,
+    tracker: Tracker,
+    status: DeckStatus,
+}
+
 #[derive(Default)]
 pub struct DeckTrackers {
-    entries: BTreeMap<String, (String, Tracker)>,
+    entries: BTreeMap<String, DeckEntry>,
 }
 
 pub fn corrected_pos(located: &Located, query_start: f64, now: f64) -> f64 {
@@ -101,16 +122,27 @@ impl DeckTrackers {
             .retain(|preset, _| decks.iter().any(|(loaded, _)| loaded == preset));
     }
 
-    pub fn tracker(&mut self, preset: &str, video_id: &str) -> &mut Tracker {
-        let (current, tracker) = self
-            .entries
-            .entry(preset.to_string())
-            .or_insert_with(|| (video_id.to_string(), Tracker::new()));
-        if current != video_id {
-            *current = video_id.to_string();
-            tracker.reset();
+    pub fn entry(&mut self, preset: &str, video_id: &str) -> &mut DeckEntry {
+        let entry = self.entries.entry(preset.to_string()).or_default();
+        if entry.video_id != video_id {
+            *entry = DeckEntry {
+                video_id: video_id.to_string(),
+                ..DeckEntry::default()
+            };
         }
-        tracker
+        entry
+    }
+
+    pub fn tracker(&mut self, preset: &str, video_id: &str) -> &mut Tracker {
+        &mut self.entry(preset, video_id).tracker
+    }
+}
+
+fn tick_of(verdict: Verdict) -> Tick {
+    match verdict {
+        Verdict::Accept(located) => Tick::Accepted { rate: located.rate },
+        Verdict::Lock(located) => Tick::Locked { rate: located.rate },
+        Verdict::Reject => Tick::Rejected,
     }
 }
 
@@ -120,27 +152,35 @@ pub fn sync_tick(
     query: &Features,
     query_start: f64,
     trackers: &mut DeckTrackers,
-    locate: impl Fn(&Features, &Features) -> Option<Located>,
-) -> Vec<SyncSend> {
+    mut locate: impl FnMut(&Arc<Features>, &Features) -> Option<Located>,
+) -> TickOutcome {
     trackers.retain_loaded(decks);
-    decks
-        .iter()
-        .filter_map(|(preset, video_id)| {
-            let reference = refs_get(video_id)?;
-            let observation = Observation {
+    let mut outcome = TickOutcome::default();
+    for (preset, video_id) in decks {
+        let entry = trackers.entry(preset, video_id);
+        let verdict = refs_get(video_id).map(|reference| {
+            entry.tracker.observe(Observation {
                 located: locate(&reference, query),
                 query_start,
-            };
-            match trackers.tracker(preset, video_id).observe(observation) {
-                Verdict::Accept(located) => Some(SyncSend {
-                    preset: preset.clone(),
-                    located,
-                    query_start,
-                }),
-                Verdict::Reject => None,
-            }
-        })
-        .collect()
+            })
+        });
+        let tick = verdict.map_or(Tick::NoReference, tick_of);
+        outcome
+            .lines
+            .extend(entry.status.observe(tick).into_iter().map(|line| DeckLine {
+                preset: preset.clone(),
+                video_id: video_id.clone(),
+                line,
+            }));
+        if let Some(located) = verdict.and_then(Verdict::located) {
+            outcome.sends.push(SyncSend {
+                preset: preset.clone(),
+                located,
+                query_start,
+            });
+        }
+    }
+    outcome
 }
 
 fn next_deadline(previous: f64, interval: f64, now: f64) -> f64 {
@@ -178,13 +218,22 @@ fn deliver(cfg: &SyncSettings, send: &SyncSend) {
     );
 }
 
+fn report_deck_line(line: &DeckLine) {
+    output::print_deck_status(&line.preset, &describe(line.line, &line.video_id));
+}
+
+struct TickState {
+    trackers: DeckTrackers,
+    matchers: MatcherCache,
+    stale_watch: StaleWatch,
+}
+
 fn run_tick(
     cfg: &SyncSettings,
     decks: &Decks,
     refs: &RefStore,
     ring: &Mutex<Ring>,
-    trackers: &mut DeckTrackers,
-    stale_watch: &mut StaleWatch,
+    state: &mut TickState,
 ) {
     let loaded = decks.loaded();
     let (snapshot, end_time) = {
@@ -192,20 +241,26 @@ fn run_tick(
         (guard.last(cfg.window), guard.end_time())
     };
     let stale = capture_is_stale(mono_now(), end_time, cfg.interval);
-    report_stale_change(stale_watch.observe(stale));
+    report_stale_change(state.stale_watch.observe(stale));
     let Some((samples, query_start)) = snapshot.filter(|_| !stale) else {
         return;
     };
     let query = features(&samples);
-    let sends = sync_tick(
+    let references: Vec<_> = loaded.iter().filter_map(|(_, id)| refs.get(id)).collect();
+    state.matchers.retain(&references);
+    let matchers = &mut state.matchers;
+    let outcome = sync_tick(
         &loaded,
         |id| refs.get(id),
         &query,
         query_start,
-        trackers,
-        locate,
+        &mut state.trackers,
+        |reference, query| matchers.locate(reference, query),
     );
-    for send in &sends {
+    for line in &outcome.lines {
+        report_deck_line(line);
+    }
+    for send in &outcome.sends {
         deliver(cfg, send);
     }
 }
@@ -225,12 +280,15 @@ pub fn run_sync_while(cfg: &SyncSettings, mut keep_running: impl FnMut() -> bool
         Arc::clone(&refs),
     )?;
     let (_stream, ring) = open_input(cfg.device.as_deref())?;
-    let mut trackers = DeckTrackers::new();
-    let mut stale_watch = StaleWatch::default();
+    let mut state = TickState {
+        trackers: DeckTrackers::new(),
+        matchers: MatcherCache::new(),
+        stale_watch: StaleWatch::default(),
+    };
     let mut deadline = mono_now() + cfg.interval;
     while keep_running() {
         std::thread::sleep(Duration::from_secs_f64((deadline - mono_now()).max(0.0)));
-        run_tick(cfg, &decks, &refs, &ring, &mut trackers, &mut stale_watch);
+        run_tick(cfg, &decks, &refs, &ring, &mut state);
         deadline = next_deadline(deadline, cfg.interval, mono_now());
     }
     Ok(())
@@ -285,7 +343,7 @@ mod tests {
         let decks = [deck("P1", "aaa"), deck("P2", "bbb")];
         let refs = |id: &str| (id == "bbb").then(|| reference(7));
         let seen = RefCell::new(Vec::new());
-        let locate = |r: &Features, _q: &Features| {
+        let locate = |r: &Arc<Features>, _q: &Features| {
             seen.borrow_mut().push(r.frames);
             Some(located(30.0))
         };
@@ -302,12 +360,12 @@ mod tests {
         let first = sync_tick(&decks, refs, &query(), 10.0, &mut trackers, |_, _| {
             Some(located(30.0))
         });
-        assert!(first.is_empty());
+        assert!(first.sends.is_empty());
         let second = sync_tick(&decks, refs, &query(), 12.0, &mut trackers, |_, _| {
             Some(located(32.0))
         });
         assert_eq!(
-            second,
+            second.sends,
             vec![SyncSend {
                 preset: "P1".into(),
                 located: located(32.0),
@@ -315,7 +373,72 @@ mod tests {
             }]
         );
         let unmatched = sync_tick(&decks, refs, &query(), 14.0, &mut trackers, |_, _| None);
-        assert!(unmatched.is_empty());
+        assert!(unmatched.sends.is_empty());
+    }
+
+    fn lines_of(outcome: &TickOutcome) -> Vec<(&str, StatusLine)> {
+        outcome
+            .lines
+            .iter()
+            .map(|l| (l.preset.as_str(), l.line))
+            .collect()
+    }
+
+    #[test]
+    fn tick_reports_status_changes_per_deck() {
+        let decks = [deck("P1", "aaa"), deck("P2", "bbb")];
+        let refs = |id: &str| (id == "bbb").then(|| reference(7));
+        let mut trackers = DeckTrackers::new();
+        let mut tick = |at: f64, pos: f64| {
+            sync_tick(&decks, refs, &query(), at, &mut trackers, |_, _| {
+                Some(located(pos))
+            })
+        };
+        let first = tick(10.0, 30.0);
+        assert_eq!(
+            lines_of(&first),
+            [
+                ("P1", StatusLine::Fetching),
+                ("P2", StatusLine::ReferenceReady),
+                ("P2", StatusLine::Searching),
+            ]
+        );
+        assert_eq!(first.lines[0].video_id, "aaa");
+        let second = tick(12.0, 32.0);
+        assert_eq!(
+            lines_of(&second),
+            [("P2", StatusLine::Locked { rate: 1.0 })]
+        );
+        assert!(tick(14.0, 34.0).lines.is_empty());
+    }
+
+    #[test]
+    fn a_new_video_restarts_the_deck_status() {
+        let mut trackers = DeckTrackers::new();
+        let refs = |_: &str| Some(reference(7));
+        sync_tick(
+            &[deck("P1", "aaa")],
+            refs,
+            &query(),
+            0.0,
+            &mut trackers,
+            |_, _| None,
+        );
+        let changed = sync_tick(
+            &[deck("P1", "bbb")],
+            refs,
+            &query(),
+            2.0,
+            &mut trackers,
+            |_, _| None,
+        );
+        assert_eq!(
+            lines_of(&changed),
+            [
+                ("P1", StatusLine::ReferenceReady),
+                ("P1", StatusLine::Searching)
+            ]
+        );
     }
 
     fn lock_on(tracker: &mut Tracker) {

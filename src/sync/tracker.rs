@@ -12,8 +12,20 @@ pub struct Observation {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Verdict {
+    /// Follows the current lock's prediction.
     Accept(Located),
+    /// Starts a lock: the first one, or a jump to a new position.
+    Lock(Located),
     Reject,
+}
+
+impl Verdict {
+    pub fn located(self) -> Option<Located> {
+        match self {
+            Verdict::Accept(located) | Verdict::Lock(located) => Some(located),
+            Verdict::Reject => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -93,7 +105,7 @@ impl Tracker {
             return Verdict::Reject;
         }
         if agrees(last, anchor) {
-            return self.lock_on(anchor);
+            return self.hold(anchor);
         }
         match jump {
             Some(previous) if agrees(previous, anchor) => self.lock_on(anchor),
@@ -108,11 +120,20 @@ impl Tracker {
     }
 
     fn lock_on(&mut self, anchor: Anchor) -> Verdict {
+        self.set_locked(anchor);
+        Verdict::Lock(anchor.located)
+    }
+
+    fn hold(&mut self, anchor: Anchor) -> Verdict {
+        self.set_locked(anchor);
+        Verdict::Accept(anchor.located)
+    }
+
+    fn set_locked(&mut self, anchor: Anchor) {
         self.state = State::Locked {
             last: anchor,
             jump: None,
         };
-        Verdict::Accept(anchor.located)
     }
 }
 
@@ -141,7 +162,11 @@ mod tests {
     }
 
     fn accepted(verdict: Verdict) -> bool {
-        matches!(verdict, Verdict::Accept(_))
+        matches!(verdict, Verdict::Accept(_) | Verdict::Lock(_))
+    }
+
+    fn locks(verdict: Verdict) -> bool {
+        matches!(verdict, Verdict::Lock(_))
     }
 
     fn locked_tracker() -> Tracker {
@@ -207,6 +232,17 @@ mod tests {
         t.observe(good(80.0, 4.0));
         assert!(accepted(t.observe(good(16.0, 6.0))));
         assert_eq!(t.observe(good(82.0, 8.0)), Verdict::Reject);
+    }
+
+    #[test]
+    fn the_first_lock_and_a_jump_lock_while_on_prediction_only_accepts() {
+        let mut t = Tracker::new();
+        t.observe(good(10.0, 0.0));
+        assert!(locks(t.observe(good(12.0, 2.0))));
+        assert!(matches!(t.observe(good(14.0, 4.0)), Verdict::Accept(_)));
+        t.observe(good(80.0, 6.0));
+        assert!(locks(t.observe(good(82.0, 8.0))));
+        assert!(matches!(t.observe(good(84.0, 10.0)), Verdict::Accept(_)));
     }
 
     #[test]

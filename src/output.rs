@@ -68,6 +68,14 @@ pub fn print_sync(
     }
 }
 
+pub fn deck_status_line(preset: &str, status: &str) -> String {
+    format!("{preset}: {status}")
+}
+
+pub fn print_deck_status(preset: &str, status: &str) {
+    println!("{}", deck_status_line(preset, status));
+}
+
 pub fn device_lines(devices: &[Device]) -> String {
     let Some(first) = devices.first() else {
         return "No audio devices found.".to_string();
@@ -246,6 +254,14 @@ mod tests {
         assert!(out.contains("(dry-run)"));
         assert!(!out.contains("\u{2713}"));
         assert!(out.ends_with("/cannelloni/sync P2 56.89s \u{00d7}1.061 score 0.43"));
+    }
+
+    #[test]
+    fn deck_status_line_prefixes_the_preset() {
+        assert_eq!(
+            deck_status_line("P1", "locked \u{00d7}1.25"),
+            "P1: locked \u{00d7}1.25"
+        );
     }
 
     #[test]
