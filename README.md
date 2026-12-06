@@ -295,9 +295,11 @@ the position error stays around ±0.02 s near normal speed and within about
 structure, and does not follow bootlegs that restructure it.
 
 While running, each deck prints one line whenever its state changes, for
-example `P1: fetching <videoId>`, `P1: reference ready`,
-`P1: searching (no match)`, `P1: locked ×1.25`, and `P1: lost` (a locked deck
-that no match has confirmed for three ticks in a row).
+example `P1: fetching "<videoId>"`, `P1: reference ready`, `P1: searching`
+(the first tick: a lock always needs two matches), `P1: searching (no match)`
+(still nothing on the next tick), `P1: locked ×1.25`, and `P1: lost` (a locked
+deck that no match has confirmed for three ticks in a row). Deck announcements
+with a malformed video ID are ignored.
 
 The audio fetched with yt-dlp is used only for matching; only the extracted
 features are cached (under the directory `ziti` uses for its cache, the

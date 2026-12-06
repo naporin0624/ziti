@@ -284,8 +284,10 @@ compose の設定はデッキのポートを公開していません。コンテ
 構成を変えた bootleg には追従しません。
 
 動作中は、デッキの状態が変わったときだけ 1 行を表示します。たとえば
-`P1: fetching <videoId>`、`P1: reference ready`、`P1: searching (no match)`、
-`P1: locked ×1.25`、`P1: lost`（ロック中のデッキが 3 回続けて照合で確かめられなかった）です。
+`P1: fetching "<videoId>"`、`P1: reference ready`、`P1: searching`（最初の照合。ロックには
+2 回の一致が要ります）、`P1: searching (no match)`（次の照合でも一致しない）、`P1: locked ×1.25`、
+`P1: lost`（ロック中のデッキが 3 回続けて照合で確かめられなかった）です。
+動画 ID の形式が正しくないデッキの知らせは無視します。
 
 yt-dlp で取得した音声は照合にだけ使い、キャッシュに残すのは抽出した特徴量だけです
 （保存先は OS のキャッシュディレクトリ配下）。

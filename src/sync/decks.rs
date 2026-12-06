@@ -1,6 +1,6 @@
 use crate::osc::decode_deck_message;
 use crate::output;
-use crate::sync::reference::RefStore;
+use crate::sync::reference::{validate_video_id, RefStore};
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
@@ -88,6 +88,9 @@ fn handle_datagram(buf: &[u8], decks: &Decks, refs: &RefStore) {
         return;
     };
     if !is_deck_preset(&preset) {
+        return;
+    }
+    if !video_id.is_empty() && validate_video_id(&video_id).is_err() {
         return;
     }
     decks.apply(&preset, &video_id);
@@ -213,6 +216,40 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(fetched.load(Ordering::SeqCst), 0);
         assert!(decks.loaded().is_empty());
+    }
+
+    #[test]
+    fn invalid_video_id_datagram_is_dropped() {
+        let fetched = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&fetched);
+        let refs = RefStore::with_fetcher(Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(Features {
+                frames: 0,
+                data: vec![],
+            })
+        }));
+        let decks = Decks::new();
+        for bad in ["\x1b[2Jabc", "\x1b[2Jabcdef", "../../etc/x"] {
+            let buf = encode_deck_message("P1", bad).unwrap();
+            handle_datagram(&buf, &decks, &refs);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(fetched.load(Ordering::SeqCst), 0);
+        assert!(decks.loaded().is_empty());
+    }
+
+    #[test]
+    fn an_empty_video_id_still_unloads_the_deck() {
+        let refs = RefStore::with_fetcher(Arc::new(|_| bail_fetch()));
+        let decks = Decks::new();
+        decks.apply("P1", ID);
+        handle_datagram(&encode_deck_message("P1", "").unwrap(), &decks, &refs);
+        assert!(decks.loaded().is_empty());
+    }
+
+    fn bail_fetch() -> anyhow::Result<Features> {
+        anyhow::bail!("must not fetch")
     }
 
     #[test]

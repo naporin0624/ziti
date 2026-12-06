@@ -107,6 +107,9 @@ impl Tracker {
         if agrees(last, anchor) {
             return self.hold(anchor);
         }
+        if anchor.located.margin < MIN_MARGIN {
+            return Verdict::Reject;
+        }
         match jump {
             Some(previous) if agrees(previous, anchor) => self.lock_on(anchor),
             _ => {
@@ -224,6 +227,20 @@ mod tests {
         t.observe(good(80.0, 4.0));
         assert!(accepted(t.observe(good(82.0, 6.0))));
         assert!(accepted(t.observe(good(84.0, 8.0))));
+    }
+
+    #[test]
+    fn a_low_margin_off_prediction_pair_does_not_jump() {
+        for (first, second) in [(0.04, 0.2), (0.2, 0.04), (0.04, 0.04)] {
+            let mut t = locked_tracker();
+            t.observe(obs(80.0, 0.5, first, 4.0));
+            assert_eq!(
+                t.observe(obs(82.0, 0.5, second, 6.0)),
+                Verdict::Reject,
+                "margins {first} {second}"
+            );
+            assert!(matches!(t.observe(good(18.0, 8.0)), Verdict::Accept(_)));
+        }
     }
 
     #[test]

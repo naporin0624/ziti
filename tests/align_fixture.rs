@@ -147,3 +147,39 @@ fn locates_dj_tempo_changes_within_120ms() {
         }
     }
 }
+
+const NEGATIVE_SCORE_LIMIT: f64 = 0.30;
+const NEGATIVE_WATCH_SCORE: f64 = 0.25;
+
+#[test]
+#[ignore = "needs ffmpeg, ZITI_ALIGN_NEG_REF=<file> and ZITI_ALIGN_NEG_QUERIES=<file:file:…>"]
+fn other_songs_score_below_the_negative_limit() {
+    let (Ok(reference_path), Ok(queries)) = (
+        std::env::var("ZITI_ALIGN_NEG_REF"),
+        std::env::var("ZITI_ALIGN_NEG_QUERIES"),
+    ) else {
+        eprintln!("ZITI_ALIGN_NEG_REF / ZITI_ALIGN_NEG_QUERIES are not set; skipping");
+        return;
+    };
+    let reference = features(&decode(&reference_path, 0.0, 1.0e6, None));
+    for path in queries.split(':').filter(|p| !p.is_empty()) {
+        for start in [40.0, 90.0] {
+            let found =
+                locate(&reference, &features(&query_samples(path, start, None))).expect("located");
+            let watch = if found.score >= NEGATIVE_WATCH_SCORE {
+                "  <- above MIN_SCORE"
+            } else {
+                ""
+            };
+            println!(
+                "NEG {path} @{start}: rate {:.3} score {:.3} margin {:.3}{watch}",
+                found.rate, found.score, found.margin
+            );
+            assert!(
+                found.score < NEGATIVE_SCORE_LIMIT,
+                "{path} @{start}: score {}",
+                found.score
+            );
+        }
+    }
+}

@@ -192,10 +192,11 @@ pub fn coarse_rates() -> impl Iterator<Item = f64> {
 
 pub fn fine_rates(center: f64) -> impl Iterator<Item = f64> {
     geomspace(center / RATE_STEP, center * RATE_STEP, FINE_RATES)
+        .map(|rate| rate.clamp(MIN_RATE, MAX_RATE))
 }
 
 fn max_searched_rate() -> f64 {
-    MAX_RATE * RATE_STEP
+    MAX_RATE
 }
 
 fn max_stretched_frames(query_frames: usize) -> usize {
@@ -515,6 +516,17 @@ mod tests {
         assert!((rates[0] - 2.0 / 1.03).abs() < 1e-12);
         assert!((rates[6] - 2.0).abs() < 1e-12);
         assert!((rates[12] - 2.0 * 1.03).abs() < 1e-12);
+    }
+
+    #[test]
+    fn fine_rates_stay_inside_the_searched_range() {
+        for center in [0.25, 4.0] {
+            assert!(fine_rates(center).all(|r| (MIN_RATE..=MAX_RATE).contains(&r)));
+        }
+        let top: Vec<f64> = fine_rates(4.0).collect();
+        assert_eq!(top.len(), 13);
+        assert!((top[0] - 4.0 / 1.03).abs() < 1e-12);
+        assert_eq!(top[12], MAX_RATE);
     }
 
     #[test]

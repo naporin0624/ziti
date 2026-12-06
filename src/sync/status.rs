@@ -14,6 +14,7 @@ pub enum StatusLine {
     Fetching,
     ReferenceReady,
     Searching,
+    NoMatch,
     Locked { rate: f64 },
     Lost,
 }
@@ -24,6 +25,7 @@ enum Phase {
     New,
     Fetching,
     Ready,
+    FirstMiss,
     Searching,
     Locked {
         misses: u8,
@@ -61,14 +63,21 @@ fn step_locked(misses: u8, tick: Tick) -> (Phase, Vec<StatusLine>) {
     }
 }
 
+fn step_rejected_unlocked(phase: Phase) -> (Phase, Vec<StatusLine>) {
+    match phase {
+        Phase::Ready => (Phase::FirstMiss, vec![StatusLine::Searching]),
+        Phase::FirstMiss | Phase::Lost => (Phase::Searching, vec![StatusLine::NoMatch]),
+        _ => (phase, Vec::new()),
+    }
+}
+
 fn step_unlocked(phase: Phase, tick: Tick) -> (Phase, Vec<StatusLine>) {
     match tick {
         Tick::Accepted { rate } | Tick::Locked { rate } => (
             Phase::Locked { misses: 0 },
             vec![StatusLine::Locked { rate }],
         ),
-        Tick::Rejected if phase == Phase::Searching => (phase, Vec::new()),
-        Tick::Rejected => (Phase::Searching, vec![StatusLine::Searching]),
+        Tick::Rejected => step_rejected_unlocked(phase),
         Tick::NoReference => (phase, Vec::new()),
     }
 }
@@ -77,7 +86,9 @@ fn step(phase: Phase, tick: Tick) -> (Phase, Vec<StatusLine>) {
     match phase {
         Phase::New | Phase::Fetching => step_without_reference(phase, tick),
         Phase::Locked { misses } => step_locked(misses, tick),
-        Phase::Ready | Phase::Searching | Phase::Lost => step_unlocked(phase, tick),
+        Phase::Ready | Phase::FirstMiss | Phase::Searching | Phase::Lost => {
+            step_unlocked(phase, tick)
+        }
     }
 }
 
@@ -91,9 +102,10 @@ impl DeckStatus {
 
 pub fn describe(line: StatusLine, video_id: &str) -> String {
     match line {
-        StatusLine::Fetching => format!("fetching {video_id}"),
+        StatusLine::Fetching => format!("fetching {video_id:?}"),
         StatusLine::ReferenceReady => "reference ready".to_string(),
-        StatusLine::Searching => "searching (no match)".to_string(),
+        StatusLine::Searching => "searching".to_string(),
+        StatusLine::NoMatch => "searching (no match)".to_string(),
         StatusLine::Locked { rate } => format!("locked \u{00d7}{rate:.2}"),
         StatusLine::Lost => "lost".to_string(),
     }
@@ -118,10 +130,11 @@ mod tests {
     fn prints_only_when_the_state_changes() {
         let cases: Vec<Case> = vec![
             (
-                "fetch, then search, then lock",
+                "fetch, then search, no match, then lock",
                 vec![
                     T::NoReference,
                     T::NoReference,
+                    T::Rejected,
                     T::Rejected,
                     T::Rejected,
                     T::Locked { rate: 1.25 },
@@ -131,6 +144,7 @@ mod tests {
                     vec![L::Fetching],
                     NONE,
                     vec![L::ReferenceReady, L::Searching],
+                    vec![L::NoMatch],
                     NONE,
                     vec![L::Locked { rate: 1.25 }],
                     NONE,
@@ -206,7 +220,7 @@ mod tests {
                     NONE,
                     NONE,
                     vec![L::Lost],
-                    vec![L::Searching],
+                    vec![L::NoMatch],
                     NONE,
                     vec![L::Locked { rate: 1.0 }],
                 ],
@@ -237,9 +251,14 @@ mod tests {
     #[test]
     fn describes_each_line_for_the_terminal() {
         let id = "NDCTFWmI1Bw";
-        assert_eq!(describe(L::Fetching, id), "fetching NDCTFWmI1Bw");
+        assert_eq!(describe(L::Fetching, id), "fetching \"NDCTFWmI1Bw\"");
         assert_eq!(describe(L::ReferenceReady, id), "reference ready");
-        assert_eq!(describe(L::Searching, id), "searching (no match)");
+        assert_eq!(describe(L::Searching, id), "searching");
+        assert_eq!(describe(L::NoMatch, id), "searching (no match)");
+        assert_eq!(
+            describe(L::Fetching, "\u{1b}[2J"),
+            "fetching \"\\u{1b}[2J\""
+        );
         assert_eq!(
             describe(L::Locked { rate: 1.25 }, id),
             "locked \u{00d7}1.25"
