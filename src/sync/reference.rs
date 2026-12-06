@@ -2,12 +2,16 @@ use crate::output;
 use crate::sync::features::{features, Features, BANDS, SR};
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
+use std::io::Read;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 const RETRY_AFTER: Duration = Duration::from_secs(60);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 pub enum RefState {
     Loading,
@@ -51,9 +55,13 @@ pub fn write_cache(dir: &Path, video_id: &str, features: &Features) -> Result<()
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let bytes: Vec<u8> = features.data.iter().flat_map(|v| v.to_le_bytes()).collect();
     let path = cache_path(dir, video_id);
-    let tmp = dir.join(format!("{video_id}.f32.tmp"));
+    let tmp = dir.join(format!("{video_id}.f32.{}.tmp", std::process::id()));
     std::fs::write(&tmp, bytes).with_context(|| format!("write {}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).with_context(|| format!("rename to {}", path.display()))
+    let renamed = std::fs::rename(&tmp, &path);
+    if renamed.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    renamed.with_context(|| format!("rename to {}", path.display()))
 }
 
 pub fn read_cache(dir: &Path, video_id: &str) -> Result<Option<Features>> {
@@ -77,65 +85,125 @@ pub fn read_cache(dir: &Path, video_id: &str) -> Result<Option<Features>> {
     }))
 }
 
+fn drain<R: Read + Send + 'static>(mut reader: R) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = reader.read_to_end(&mut buf);
+        buf
+    })
+}
+
+fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<Output> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().map(drain);
+    let stderr = child.stderr.take().map(drain);
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("timed out after {}s", timeout.as_secs());
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    };
+    let collect = |h: Option<std::thread::JoinHandle<Vec<u8>>>| {
+        h.and_then(|h| h.join().ok()).unwrap_or_default()
+    };
+    Ok(Output {
+        status,
+        stdout: collect(stdout),
+        stderr: collect(stderr),
+    })
+}
+
 pub fn decode_pcm(path: &Path) -> Result<Vec<f32>> {
-    let output = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(path)
-        .args(["-ac", "1", "-ar"])
-        .arg(SR.to_string())
-        .args(["-f", "f32le", "-"])
-        .output()
-        .context("failed to run ffmpeg (is it installed?)")?;
+    let output = run_with_timeout(
+        Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args(["-ac", "1", "-ar"])
+            .arg(SR.to_string())
+            .args(["-f", "f32le", "-"]),
+        COMMAND_TIMEOUT,
+    )
+    .context("ffmpeg")?;
     if !output.status.success() {
         bail!(
             "ffmpeg failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    Ok(output
+    let pcm: Vec<f32> = output
         .stdout
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect())
+        .collect();
+    if pcm.is_empty() {
+        bail!("ffmpeg decoded no audio from {}", path.display());
+    }
+    Ok(pcm)
 }
 
 fn download_audio(video_id: &str, dir: &Path) -> Result<PathBuf> {
     let template = dir.join(format!("{video_id}.%(ext)s"));
-    let output = Command::new("yt-dlp")
-        .args(["-q", "--no-warnings", "-x", "-f", "bestaudio", "-o"])
-        .arg(&template)
-        .arg(format!("https://www.youtube.com/watch?v={video_id}"))
-        .output()
-        .context("failed to run yt-dlp (is it installed?)")?;
+    let output = run_with_timeout(
+        Command::new("yt-dlp")
+            .args([
+                "-q",
+                "--no-warnings",
+                "--no-simulate",
+                "--print",
+                "after_move:filepath",
+                "-x",
+                "-f",
+                "bestaudio",
+                "-o",
+            ])
+            .arg(&template)
+            .arg(format!("https://www.youtube.com/watch?v={video_id}")),
+        COMMAND_TIMEOUT,
+    )
+    .context("yt-dlp")?;
     if !output.status.success() {
         bail!(
             "yt-dlp failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    find_downloaded(dir, video_id)
+    printed_path_inside(&output.stdout, dir)
 }
 
-fn find_downloaded(dir: &Path, video_id: &str) -> Result<PathBuf> {
-    for entry in std::fs::read_dir(dir)? {
-        let path = entry?.path();
-        let is_audio = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with(video_id));
-        if is_audio {
-            return Ok(path);
-        }
+fn printed_path_inside(stdout: &[u8], dir: &Path) -> Result<PathBuf> {
+    let text = String::from_utf8_lossy(stdout);
+    let line = text
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty())
+        .context("yt-dlp printed no file path")?;
+    let path = PathBuf::from(line);
+    let escapes = path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir));
+    if escapes || !path.starts_with(dir) {
+        bail!("yt-dlp output path is outside the temp dir: {line}");
     }
-    bail!("yt-dlp produced no file for {video_id}")
+    Ok(path)
 }
 
 fn fetch_features(video_id: &str) -> Result<Features> {
-    let dir = std::env::temp_dir().join(format!("ziti-ref-{video_id}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-    let result = download_audio(video_id, &dir).and_then(|file| decode_pcm(&file));
-    let _ = std::fs::remove_dir_all(&dir);
-    Ok(features(&result?))
+    let dir = tempfile::Builder::new()
+        .prefix("ziti-ref-")
+        .tempdir()
+        .context("create temp dir")?;
+    let pcm = download_audio(video_id, dir.path()).and_then(|file| decode_pcm(&file))?;
+    Ok(features(&pcm))
 }
 
 pub fn load_or_fetch(video_id: &str) -> Result<Features> {
@@ -147,6 +215,10 @@ pub fn load_or_fetch(video_id: &str) -> Result<Features> {
     let fetched = fetch_features(video_id)?;
     write_cache(&dir, video_id, &fetched)?;
     Ok(fetched)
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn retryable(state: Option<&RefState>, now: Instant) -> bool {
@@ -178,9 +250,7 @@ impl RefStore {
         if validate_video_id(video_id).is_err() {
             return;
         }
-        let Ok(mut states) = self.states.lock() else {
-            return;
-        };
+        let mut states = lock(&self.states);
         if !retryable(states.get(video_id), (self.clock)()) {
             return;
         }
@@ -190,7 +260,7 @@ impl RefStore {
     }
 
     pub fn get(&self, video_id: &str) -> Option<Arc<Features>> {
-        match self.states.lock().ok()?.get(video_id)? {
+        match lock(&self.states).get(video_id)? {
             RefState::Ready(features) => Some(Arc::clone(features)),
             RefState::Loading | RefState::Failed { .. } => None,
         }
@@ -201,7 +271,9 @@ impl RefStore {
         let fetcher = Arc::clone(&self.fetcher);
         let clock = Arc::clone(&self.clock);
         std::thread::spawn(move || {
-            let next = match fetcher(&video_id) {
+            let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| fetcher(&video_id)))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("fetcher panicked")));
+            let next = match outcome {
                 Ok(features) => RefState::Ready(Arc::new(features)),
                 Err(e) => {
                     output::print_error(&format!(
@@ -210,9 +282,7 @@ impl RefStore {
                     RefState::Failed { at: clock() }
                 }
             };
-            if let Ok(mut states) = states.lock() {
-                states.insert(video_id, next);
-            }
+            lock(&states).insert(video_id, next);
         });
     }
 }
@@ -253,6 +323,51 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         cond()
+    }
+
+    fn is_failed(store: &RefStore) -> bool {
+        matches!(lock(&store.states).get(ID), Some(RefState::Failed { .. }))
+    }
+
+    #[test]
+    fn panicking_fetcher_becomes_failed_and_is_retried_later() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let offset = Arc::new(Mutex::new(Duration::ZERO));
+        let base = Instant::now();
+        let clock_offset = Arc::clone(&offset);
+        let store = RefStore::with_fetcher_and_clock(
+            Arc::new(move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                panic!("fetcher bug")
+            }),
+            Arc::new(move || base + *clock_offset.lock().unwrap()),
+        );
+        store.request(ID);
+        assert!(wait_until(|| is_failed(&store)));
+        assert!(store.get(ID).is_none());
+
+        *offset.lock().unwrap() = Duration::from_secs(61);
+        store.request(ID);
+        assert!(wait_until(|| calls.load(Ordering::SeqCst) == 2));
+    }
+
+    #[test]
+    fn printed_path_must_stay_inside_the_dir() {
+        let dir = Path::new("/tmp/ziti-ref-abc");
+        let ok = printed_path_inside(b"/tmp/ziti-ref-abc/x.webm\n", dir).unwrap();
+        assert_eq!(ok, Path::new("/tmp/ziti-ref-abc/x.webm"));
+        assert!(printed_path_inside(b"/etc/passwd\n", dir).is_err());
+        assert!(printed_path_inside(b"/tmp/ziti-ref-abc/../x\n", dir).is_err());
+        assert!(printed_path_inside(b"\n", dir).is_err());
+    }
+
+    #[test]
+    fn command_exceeding_timeout_is_killed() {
+        let started = Instant::now();
+        let result = run_with_timeout(Command::new("sleep").arg("30"), Duration::from_millis(200));
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
@@ -337,12 +452,7 @@ mod tests {
         );
         store.request(ID);
         assert!(wait_until(|| calls.load(Ordering::SeqCst) == 1));
-        wait_until(|| {
-            matches!(
-                store.states.lock().unwrap().get(ID),
-                Some(RefState::Failed { .. })
-            )
-        });
+        assert!(wait_until(|| is_failed(&store)));
 
         *offset.lock().unwrap() = Duration::from_secs(59);
         store.request(ID);

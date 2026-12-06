@@ -23,6 +23,7 @@ anyhow = "1"
 dialoguer = "0.11"
 rustfft = "6"
 dirs = "5"
+tempfile = "3"
 
 [dev-dependencies]
 rusty-hook = "0.11"
