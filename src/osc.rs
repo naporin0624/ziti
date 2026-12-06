@@ -48,6 +48,33 @@ pub fn decode_deck_message(buf: &[u8]) -> Option<(String, String)> {
     }
 }
 
+pub const SYNC_ADDRESS: &str = "/cannelloni/sync";
+
+pub fn encode_sync_message(preset: &str, pos: f32, rate: f32, score: f32) -> Result<Vec<u8>> {
+    let packet = OscPacket::Message(OscMessage {
+        addr: SYNC_ADDRESS.to_string(),
+        args: vec![
+            OscType::String(preset.to_string()),
+            OscType::Float(pos),
+            OscType::Float(rate),
+            OscType::Float(score),
+        ],
+    });
+    Ok(encoder::encode(&packet)?)
+}
+
+pub fn send_sync(
+    host: &str,
+    port: u16,
+    preset: &str,
+    pos: f32,
+    rate: f32,
+    score: f32,
+) -> Result<()> {
+    let buf = encode_sync_message(preset, pos, rate, score)?;
+    send_packet(host, port, &buf)
+}
+
 pub fn send(host: &str, port: u16, address: &str, value: &str) -> Result<()> {
     let buf = encode_message(address, value)?;
     send_packet(host, port, &buf)
@@ -92,6 +119,45 @@ mod tests {
         for buf in [wrong_addr, wrong_type, too_few, too_many, b"junk".to_vec()] {
             assert_eq!(decode_deck_message(&buf), None);
         }
+    }
+
+    fn sync_args(buf: &[u8]) -> (String, Vec<OscType>) {
+        let (_rest, packet) = decoder::decode_udp(buf).unwrap();
+        match packet {
+            OscPacket::Message(m) => (m.addr, m.args),
+            _ => panic!("expected a message"),
+        }
+    }
+
+    fn expected_sync_args() -> Vec<OscType> {
+        vec![
+            OscType::String("P2".into()),
+            OscType::Float(56.89),
+            OscType::Float(1.06),
+            OscType::Float(0.43),
+        ]
+    }
+
+    #[test]
+    fn encodes_sync_message() {
+        let buf = encode_sync_message("P2", 56.89, 1.06, 0.43).unwrap();
+        assert_eq!(
+            sync_args(&buf),
+            ("/cannelloni/sync".to_string(), expected_sync_args())
+        );
+    }
+
+    #[test]
+    fn send_sync_delivers_over_udp() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = receiver.local_addr().unwrap().port();
+        send_sync("127.0.0.1", port, "P2", 56.89, 1.06, 0.43).unwrap();
+        let mut buf = [0u8; 1024];
+        let (n, _src) = receiver.recv_from(&mut buf).unwrap();
+        assert_eq!(
+            sync_args(&buf[..n]),
+            ("/cannelloni/sync".to_string(), expected_sync_args())
+        );
     }
 
     #[test]

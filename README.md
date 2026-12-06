@@ -313,6 +313,30 @@ Git hooks are enforced with [rusty-hook](https://github.com/swellaby/rusty-hook)
 (`.rusty-hook.toml`): pre-commit runs `fmt --check` + `clippy -D warnings`, and
 pre-push runs `cargo test`.
 
+### Checking `--sync` against a real device (macOS)
+
+`tests/sync_device.rs` is an `#[ignore]` test that plays a program file into a
+loopback device (e.g. VB-Cable) with ffmpeg, runs the sync loop on that device
+for 30 s with one deck loaded, and prints each sent position next to the
+program's own clock.
+
+1. Find the loopback output's index:
+   `ffmpeg -f lavfi -i anullsrc -t 0.1 -f audiotoolbox -list_devices true -`
+2. Make a program file at the device's current sample rate (audiotoolbox does
+   not resample), e.g. 30 s into the song, optionally sped up like a pitch fader:
+   `ffmpeg -ss 30 -t 45 -i song.wav -af "asetrate=48000*1.06,aresample=44100" -ac 2 program.wav`
+3. Run it (the terminal needs microphone permission):
+
+```sh
+ZITI_SYNC_PROGRAM=program.wav ZITI_SYNC_VIDEO_ID=<videoId> \
+ZITI_SYNC_PROGRAM_START=30 ZITI_SYNC_PROGRAM_RATE=1.06 \
+ZITI_SYNC_OUTPUT_INDEX=<index> ZITI_SYNC_DEVICE=VB-Cable \
+cargo test --release --test sync_device -- --ignored --nocapture
+```
+
+`err` should stay within a few hundredths of a second of its mean. The mean
+itself also contains ffmpeg's playback start-up latency, so it is not zero.
+
 Design and implementation notes live under `docs/superpowers/`.
 
 ## License

@@ -1,4 +1,5 @@
 use crate::format::offset_seconds;
+use crate::osc::SYNC_ADDRESS;
 use crate::song::{Device, Song};
 use chrono::Local;
 use std::io::IsTerminal;
@@ -28,6 +29,42 @@ pub fn sent_float_line(host: &str, port: u16, address: &str, value: f64, dry_run
         format!("   \u{2192} (dry-run) would send OSC udp://{host}:{port} {address} {value}")
     } else {
         format!("   \u{2192} \u{2713} OSC udp://{host}:{port} {address} {value}")
+    }
+}
+
+pub fn sync_line(
+    host: &str,
+    port: u16,
+    preset: &str,
+    pos: f64,
+    rate: f64,
+    score: f64,
+    dry_run: bool,
+) -> String {
+    let marker = if dry_run {
+        "(dry-run) would send"
+    } else {
+        "\u{2713}"
+    };
+    format!(
+        "   \u{2192} {marker} OSC udp://{host}:{port} {SYNC_ADDRESS} {preset} {pos:.2}s \u{00d7}{rate:.3} score {score:.2}"
+    )
+}
+
+pub fn print_sync(
+    host: &str,
+    port: u16,
+    preset: &str,
+    pos: f64,
+    rate: f64,
+    score: f64,
+    dry_run: bool,
+) {
+    let line = sync_line(host, port, preset, pos, rate, score, dry_run);
+    if dry_run {
+        println!("{}", dim(&line));
+    } else {
+        println!("{}", green(&line));
     }
 }
 
@@ -184,6 +221,23 @@ mod tests {
         assert!(out.contains("(dry-run)"));
         assert!(out.ends_with("/ziti/offset 88.6"));
         assert!(!out.contains("\u{2713}"));
+    }
+
+    #[test]
+    fn sync_line_shows_deck_position_rate_and_score() {
+        let out = sync_line("127.0.0.1", 9100, "P2", 56.894, 1.0612, 0.4321, false);
+        assert_eq!(
+            out,
+            "   \u{2192} \u{2713} OSC udp://127.0.0.1:9100 /cannelloni/sync P2 56.89s \u{00d7}1.061 score 0.43"
+        );
+    }
+
+    #[test]
+    fn sync_line_dry_run_is_marked() {
+        let out = sync_line("127.0.0.1", 9100, "P2", 56.894, 1.0612, 0.4321, true);
+        assert!(out.contains("(dry-run)"));
+        assert!(!out.contains("\u{2713}"));
+        assert!(out.ends_with("/cannelloni/sync P2 56.89s \u{00d7}1.061 score 0.43"));
     }
 
     #[test]

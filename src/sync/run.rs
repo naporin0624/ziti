@@ -1,0 +1,306 @@
+use super::align::{locate, Located};
+use super::capture::{lock_ring, mono_now, open_input, Ring};
+use super::decks::{spawn_deck_listener, Decks};
+use super::features::{features, Features};
+use super::reference::RefStore;
+use super::tracker::{Observation, Tracker, Verdict};
+use crate::{osc, output};
+use anyhow::Result;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub struct SyncSettings {
+    pub device: Option<String>,
+    pub deck_port: u16,
+    pub window: f64,
+    pub interval: f64,
+    pub osc_host: String,
+    pub osc_port: u16,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SyncSend {
+    pub preset: String,
+    pub located: Located,
+    pub query_start: f64,
+}
+
+#[derive(Default)]
+pub struct DeckTrackers {
+    entries: BTreeMap<String, (String, Tracker)>,
+}
+
+pub fn corrected_pos(located: &Located, query_start: f64, now: f64) -> f64 {
+    located.pos + (now - query_start) * located.rate
+}
+
+impl SyncSend {
+    pub fn pos_at(&self, now: f64) -> f64 {
+        corrected_pos(&self.located, self.query_start, now)
+    }
+}
+
+impl DeckTrackers {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn retain_loaded(&mut self, decks: &[(String, String)]) {
+        self.entries
+            .retain(|preset, _| decks.iter().any(|(loaded, _)| loaded == preset));
+    }
+
+    pub fn tracker(&mut self, preset: &str, video_id: &str) -> &mut Tracker {
+        let (current, tracker) = self
+            .entries
+            .entry(preset.to_string())
+            .or_insert_with(|| (video_id.to_string(), Tracker::new()));
+        if current != video_id {
+            *current = video_id.to_string();
+            tracker.reset();
+        }
+        tracker
+    }
+}
+
+pub fn sync_tick(
+    decks: &[(String, String)],
+    refs_get: impl Fn(&str) -> Option<Arc<Features>>,
+    query: &Features,
+    query_start: f64,
+    trackers: &mut DeckTrackers,
+    locate: impl Fn(&Features, &Features) -> Option<Located>,
+) -> Vec<SyncSend> {
+    trackers.retain_loaded(decks);
+    decks
+        .iter()
+        .filter_map(|(preset, video_id)| {
+            let reference = refs_get(video_id)?;
+            let observation = Observation {
+                located: locate(&reference, query),
+                query_start,
+            };
+            match trackers.tracker(preset, video_id).observe(observation) {
+                Verdict::Accept(located) => Some(SyncSend {
+                    preset: preset.clone(),
+                    located,
+                    query_start,
+                }),
+                Verdict::Reject => None,
+            }
+        })
+        .collect()
+}
+
+fn next_deadline(previous: f64, interval: f64, now: f64) -> f64 {
+    let missed = ((now - previous) / interval).floor().max(0.0);
+    previous + (missed + 1.0) * interval
+}
+
+fn deliver(cfg: &SyncSettings, send: &SyncSend) {
+    let pos = send.pos_at(mono_now());
+    let SyncSend {
+        preset, located, ..
+    } = send;
+    if !cfg.dry_run {
+        let sent = osc::send_sync(
+            &cfg.osc_host,
+            cfg.osc_port,
+            preset,
+            pos as f32,
+            located.rate as f32,
+            located.score as f32,
+        );
+        if let Err(err) = sent {
+            output::print_error(&format!("sync: send failed: {err:#}"));
+            return;
+        }
+    }
+    output::print_sync(
+        &cfg.osc_host,
+        cfg.osc_port,
+        preset,
+        pos,
+        located.rate,
+        located.score,
+        cfg.dry_run,
+    );
+}
+
+fn run_tick(
+    cfg: &SyncSettings,
+    decks: &Decks,
+    refs: &RefStore,
+    ring: &Mutex<Ring>,
+    trackers: &mut DeckTrackers,
+) {
+    let loaded = decks.loaded();
+    let Some((samples, query_start)) = lock_ring(ring).last(cfg.window) else {
+        return;
+    };
+    let query = features(&samples);
+    let sends = sync_tick(
+        &loaded,
+        |id| refs.get(id),
+        &query,
+        query_start,
+        trackers,
+        locate,
+    );
+    for send in &sends {
+        deliver(cfg, send);
+    }
+}
+
+pub fn run_sync(cfg: &SyncSettings) -> Result<()> {
+    run_sync_while(cfg, || true)
+}
+
+pub fn run_sync_while(cfg: &SyncSettings, mut keep_running: impl FnMut() -> bool) -> Result<()> {
+    let decks = Arc::new(Decks::new());
+    let refs = Arc::new(RefStore::new());
+    spawn_deck_listener(cfg.deck_port, Arc::clone(&decks), Arc::clone(&refs))?;
+    let (_stream, ring) = open_input(cfg.device.as_deref())?;
+    let mut trackers = DeckTrackers::new();
+    let mut deadline = mono_now() + cfg.interval;
+    while keep_running() {
+        std::thread::sleep(Duration::from_secs_f64((deadline - mono_now()).max(0.0)));
+        run_tick(cfg, &decks, &refs, &ring, &mut trackers);
+        deadline = next_deadline(deadline, cfg.interval, mono_now());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn located(pos: f64) -> Located {
+        Located {
+            pos,
+            rate: 1.0,
+            score: 0.6,
+            margin: 0.2,
+        }
+    }
+
+    fn reference(frames: usize) -> Arc<Features> {
+        Arc::new(Features {
+            frames,
+            data: Vec::new(),
+        })
+    }
+
+    fn query() -> Features {
+        Features {
+            frames: 1,
+            data: Vec::new(),
+        }
+    }
+
+    fn deck(preset: &str, video: &str) -> (String, String) {
+        (preset.to_string(), video.to_string())
+    }
+
+    #[test]
+    fn corrected_pos_advances_by_elapsed_times_rate() {
+        let found = Located {
+            pos: 50.0,
+            rate: 1.06,
+            score: 0.5,
+            margin: 0.1,
+        };
+        let pos = corrected_pos(&found, 10.0, 16.5);
+        assert!((pos - (50.0 + 6.5 * 1.06)).abs() < 1e-9, "pos {pos}");
+    }
+
+    #[test]
+    fn tick_skips_decks_without_reference_and_locates_the_rest() {
+        let decks = [deck("P1", "aaa"), deck("P2", "bbb")];
+        let refs = |id: &str| (id == "bbb").then(|| reference(7));
+        let seen = RefCell::new(Vec::new());
+        let locate = |r: &Features, _q: &Features| {
+            seen.borrow_mut().push(r.frames);
+            Some(located(30.0))
+        };
+        let mut trackers = DeckTrackers::new();
+        sync_tick(&decks, refs, &query(), 0.0, &mut trackers, locate);
+        assert_eq!(*seen.borrow(), vec![7]);
+    }
+
+    #[test]
+    fn tick_sends_only_on_accept() {
+        let decks = [deck("P1", "aaa")];
+        let refs = |_: &str| Some(reference(7));
+        let mut trackers = DeckTrackers::new();
+        let first = sync_tick(&decks, refs, &query(), 10.0, &mut trackers, |_, _| {
+            Some(located(30.0))
+        });
+        assert!(first.is_empty());
+        let second = sync_tick(&decks, refs, &query(), 12.0, &mut trackers, |_, _| {
+            Some(located(32.0))
+        });
+        assert_eq!(
+            second,
+            vec![SyncSend {
+                preset: "P1".into(),
+                located: located(32.0),
+                query_start: 12.0,
+            }]
+        );
+        let unmatched = sync_tick(&decks, refs, &query(), 14.0, &mut trackers, |_, _| None);
+        assert!(unmatched.is_empty());
+    }
+
+    fn lock_on(tracker: &mut Tracker) {
+        for (pos, at) in [(30.0, 10.0), (32.0, 12.0)] {
+            tracker.observe(Observation {
+                located: Some(located(pos)),
+                query_start: at,
+            });
+        }
+    }
+
+    fn follow_up(tracker: &mut Tracker) -> Verdict {
+        tracker.observe(Observation {
+            located: Some(located(34.0)),
+            query_start: 14.0,
+        })
+    }
+
+    #[test]
+    fn tracker_resets_when_the_video_changes() {
+        let mut trackers = DeckTrackers::new();
+        lock_on(trackers.tracker("P1", "aaa"));
+        assert_eq!(follow_up(trackers.tracker("P1", "bbb")), Verdict::Reject);
+    }
+
+    #[test]
+    fn tracker_survives_while_the_video_stays() {
+        let mut trackers = DeckTrackers::new();
+        lock_on(trackers.tracker("P1", "aaa"));
+        assert!(matches!(
+            follow_up(trackers.tracker("P1", "aaa")),
+            Verdict::Accept(_)
+        ));
+    }
+
+    #[test]
+    fn unloaded_decks_lose_their_tracker() {
+        let mut trackers = DeckTrackers::new();
+        lock_on(trackers.tracker("P1", "aaa"));
+        trackers.retain_loaded(&[deck("P2", "bbb")]);
+        assert_eq!(follow_up(trackers.tracker("P1", "aaa")), Verdict::Reject);
+    }
+
+    #[test]
+    fn next_deadline_follows_the_grid_and_skips_overrun_periods() {
+        assert_eq!(next_deadline(10.0, 2.0, 10.5), 12.0);
+        assert_eq!(next_deadline(10.0, 2.0, 12.3), 14.0);
+        assert_eq!(next_deadline(10.0, 2.0, 15.9), 16.0);
+        assert_eq!(next_deadline(10.0, 2.0, 9.0), 12.0);
+    }
+}

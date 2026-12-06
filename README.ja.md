@@ -297,6 +297,29 @@ git hook は [rusty-hook](https://github.com/swellaby/rusty-hook) で担保し�
 （`.rusty-hook.toml`）。pre-commit で `fmt --check` + `clippy -D warnings`、pre-push で
 `cargo test` が自動実行されます。
 
+### `--sync` を実機で確かめる (macOS)
+
+`tests/sync_device.rs` は `#[ignore]` のテストです。ffmpeg で program ファイルを
+ループバック装置 (VB-Cable など) に流し、その装置を録音する同期ループを 1 デッキで
+30 秒動かして、送った位置と program 自身の時計を並べて表示します。
+
+1. ループバック出力の番号を調べる:
+   `ffmpeg -f lavfi -i anullsrc -t 0.1 -f audiotoolbox -list_devices true -`
+2. 装置の現在のサンプルレートで program ファイルを作る (audiotoolbox は変換しない)。
+   例: 曲の 30 秒目から、ピッチフェーダーのように 1.06 倍にする:
+   `ffmpeg -ss 30 -t 45 -i song.wav -af "asetrate=48000*1.06,aresample=44100" -ac 2 program.wav`
+3. 実行する (ターミナルにマイクの許可が要る):
+
+```sh
+ZITI_SYNC_PROGRAM=program.wav ZITI_SYNC_VIDEO_ID=<videoId> \
+ZITI_SYNC_PROGRAM_START=30 ZITI_SYNC_PROGRAM_RATE=1.06 \
+ZITI_SYNC_OUTPUT_INDEX=<index> ZITI_SYNC_DEVICE=VB-Cable \
+cargo test --release --test sync_device -- --ignored --nocapture
+```
+
+`err` は平均から 100 分の数秒以内に収まるはずです。平均そのものには ffmpeg の
+再生開始の遅れが含まれるので 0 にはなりません。
+
 設計と実装計画は `docs/superpowers/` 配下にあります。
 
 ## ライセンス
