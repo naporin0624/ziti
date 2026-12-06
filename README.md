@@ -289,14 +289,16 @@ then make `ziti` download a YouTube video's audio by sending it a video ID.
 A position is sent only after two consecutive matches agree, and then
 follows the prediction; a jump is accepted once two off-prediction matches
 agree with each other. Playback speeds from 0.25× to 4.0× are searched;
-matching is reliable up to about 3×, and 4× only sometimes locks. In our tests
+matching is reliable up to about 3×, and 4× only sometimes locks. Very slow
+(below 0.5×) or fast (above 2×) playback needs more agreeing matches, so it
+takes a few more seconds to lock on. In our tests
 the position error stays around ±0.02 s near normal speed and within about
 ±0.1 s at 0.25×–3×. It follows remixes that keep the original song's
 structure, and does not follow bootlegs that restructure it.
 
 While running, each deck prints one line whenever its state changes, for
 example `P1: fetching "<videoId>"`, `P1: reference ready`, `P1: searching`
-(the first tick: a lock always needs two matches), `P1: searching (no match)`
+(the first tick: a lock needs at least two matches), `P1: searching (no match)`
 (still nothing on the next tick), `P1: locked ×1.25`, and `P1: lost` (a locked
 deck that no match has confirmed for three ticks in a row). Deck announcements
 with a malformed video ID are ignored.

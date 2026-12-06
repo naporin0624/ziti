@@ -34,10 +34,17 @@ struct Anchor {
     query_start: f64,
 }
 
+/// Consecutive eligible observations that each agree with the one before.
+#[derive(Debug, Clone, Copy)]
+struct Chain {
+    last: Anchor,
+    length: usize,
+}
+
 #[derive(Debug)]
 enum State {
-    Searching { candidate: Option<Anchor> },
-    Locked { last: Anchor, jump: Option<Anchor> },
+    Searching { chain: Option<Chain> },
+    Locked { last: Anchor, jump: Option<Chain> },
 }
 
 pub struct Tracker {
@@ -54,6 +61,34 @@ fn is_candidate(located: &Located) -> bool {
     located.score >= MIN_SCORE && located.margin >= MIN_MARGIN
 }
 
+/// Very slow or fast matches compare a short stretch of reference, so they alias more easily.
+pub fn observations_to_lock(rate: f64) -> usize {
+    if rate < 0.5 {
+        4
+    } else if rate > 2.0 {
+        3
+    } else {
+        2
+    }
+}
+
+fn extend(chain: Option<Chain>, anchor: Anchor) -> Chain {
+    match chain {
+        Some(chain) if agrees(chain.last, anchor) => Chain {
+            last: anchor,
+            length: chain.length + 1,
+        },
+        _ => Chain {
+            last: anchor,
+            length: 1,
+        },
+    }
+}
+
+fn completes(chain: Chain) -> bool {
+    chain.length >= observations_to_lock(chain.last.located.rate)
+}
+
 impl Default for Tracker {
     fn default() -> Self {
         Self::new()
@@ -63,12 +98,12 @@ impl Default for Tracker {
 impl Tracker {
     pub fn new() -> Self {
         Self {
-            state: State::Searching { candidate: None },
+            state: State::Searching { chain: None },
         }
     }
 
     pub fn reset(&mut self) {
-        self.state = State::Searching { candidate: None };
+        self.state = State::Searching { chain: None };
     }
 
     pub fn observe(&mut self, obs: Observation) -> Verdict {
@@ -80,27 +115,24 @@ impl Tracker {
             query_start: obs.query_start,
         };
         match self.state {
-            State::Searching { candidate } => self.observe_searching(candidate, anchor),
+            State::Searching { chain } => self.observe_searching(chain, anchor),
             State::Locked { last, jump } => self.observe_locked(last, jump, anchor),
         }
     }
 
-    fn observe_searching(&mut self, candidate: Option<Anchor>, anchor: Anchor) -> Verdict {
+    fn observe_searching(&mut self, chain: Option<Chain>, anchor: Anchor) -> Verdict {
         if !is_candidate(&anchor.located) {
             return Verdict::Reject;
         }
-        match candidate {
-            Some(previous) if agrees(previous, anchor) => self.lock_on(anchor),
-            _ => {
-                self.state = State::Searching {
-                    candidate: Some(anchor),
-                };
-                Verdict::Reject
-            }
+        let chain = extend(chain, anchor);
+        if completes(chain) {
+            return self.lock_on(anchor);
         }
+        self.state = State::Searching { chain: Some(chain) };
+        Verdict::Reject
     }
 
-    fn observe_locked(&mut self, last: Anchor, jump: Option<Anchor>, anchor: Anchor) -> Verdict {
+    fn observe_locked(&mut self, last: Anchor, jump: Option<Chain>, anchor: Anchor) -> Verdict {
         if anchor.located.score < MIN_SCORE {
             return Verdict::Reject;
         }
@@ -110,16 +142,15 @@ impl Tracker {
         if anchor.located.margin < MIN_MARGIN {
             return Verdict::Reject;
         }
-        match jump {
-            Some(previous) if agrees(previous, anchor) => self.lock_on(anchor),
-            _ => {
-                self.state = State::Locked {
-                    last,
-                    jump: Some(anchor),
-                };
-                Verdict::Reject
-            }
+        let jump = extend(jump, anchor);
+        if completes(jump) {
+            return self.lock_on(anchor);
         }
+        self.state = State::Locked {
+            last,
+            jump: Some(jump),
+        };
+        Verdict::Reject
     }
 
     fn lock_on(&mut self, anchor: Anchor) -> Verdict {
@@ -177,6 +208,89 @@ mod tests {
         t.observe(good(10.0, 0.0));
         assert!(accepted(t.observe(good(12.0, 2.0))));
         t
+    }
+
+    fn at_rate(rate: f64, pos0: f64, step: usize) -> Observation {
+        let t = 2.0 * step as f64;
+        obs_at_rate(pos0 + t * rate, rate, 0.5, 0.2, t)
+    }
+
+    fn verdicts(t: &mut Tracker, observations: &[Observation]) -> Vec<&'static str> {
+        observations
+            .iter()
+            .map(|&o| match t.observe(o) {
+                Verdict::Reject => "reject",
+                Verdict::Accept(_) => "accept",
+                Verdict::Lock(_) => "lock",
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_lock_needs_more_agreeing_observations_outside_half_to_double_speed() {
+        let cases: [(f64, &[&str]); 7] = [
+            (1.0, &["reject", "lock", "accept"]),
+            (0.5, &["reject", "lock", "accept"]),
+            (2.0, &["reject", "lock", "accept"]),
+            (0.3, &["reject", "reject", "reject", "lock", "accept"]),
+            (0.49, &["reject", "reject", "reject", "lock", "accept"]),
+            (3.0, &["reject", "reject", "lock", "accept"]),
+            (2.01, &["reject", "reject", "lock", "accept"]),
+        ];
+        for (rate, expected) in cases {
+            let mut t = Tracker::new();
+            let seen: Vec<_> = (0..expected.len())
+                .map(|i| at_rate(rate, 10.0, i))
+                .collect();
+            assert_eq!(verdicts(&mut t, &seen), expected, "rate {rate}");
+        }
+    }
+
+    #[test]
+    fn a_non_agreeing_eligible_observation_restarts_the_chain() {
+        let mut t = Tracker::new();
+        let seen = [
+            at_rate(0.3, 10.0, 0),
+            at_rate(0.3, 10.0, 1),
+            at_rate(0.3, 10.0, 2),
+            at_rate(0.3, 50.0, 3),
+            at_rate(0.3, 50.0, 4),
+            at_rate(0.3, 50.0, 5),
+            at_rate(0.3, 50.0, 6),
+        ];
+        assert_eq!(
+            verdicts(&mut t, &seen),
+            ["reject", "reject", "reject", "reject", "reject", "reject", "lock"]
+        );
+    }
+
+    #[test]
+    fn an_ineligible_observation_leaves_the_chain_unchanged() {
+        let mut t = Tracker::new();
+        let low = obs_at_rate(99.0, 0.3, 0.1, 0.2, 3.0);
+        let seen = [
+            at_rate(0.3, 10.0, 0),
+            at_rate(0.3, 10.0, 1),
+            low,
+            at_rate(0.3, 10.0, 2),
+            at_rate(0.3, 10.0, 3),
+        ];
+        assert_eq!(
+            verdicts(&mut t, &seen),
+            ["reject", "reject", "reject", "reject", "lock"]
+        );
+    }
+
+    #[test]
+    fn a_slow_jump_needs_four_agreeing_off_prediction_observations() {
+        let mut t = Tracker::new();
+        let locked: Vec<_> = (0..4).map(|i| at_rate(0.3, 10.0, i)).collect();
+        assert_eq!(verdicts(&mut t, &locked).last(), Some(&"lock"));
+        let jumped: Vec<_> = (4..9).map(|i| at_rate(0.3, 80.0, i)).collect();
+        assert_eq!(
+            verdicts(&mut t, &jumped),
+            ["reject", "reject", "reject", "lock", "accept"]
+        );
     }
 
     #[test]
