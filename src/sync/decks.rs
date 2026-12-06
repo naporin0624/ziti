@@ -1,7 +1,9 @@
 use crate::osc::decode_deck_message;
+use crate::output;
 use crate::sync::reference::RefStore;
 use anyhow::Result;
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::net::UdpSocket;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -9,6 +11,7 @@ use std::time::Duration;
 
 const PRESETS: [&str; 4] = ["P1", "P2", "P3", "P4"];
 const READ_TIMEOUT: Duration = Duration::from_millis(500);
+const RECV_ERROR_BACKOFF: Duration = Duration::from_millis(200);
 const MAX_DATAGRAM: usize = 2048;
 
 #[derive(Default)]
@@ -22,7 +25,7 @@ impl Decks {
     }
 
     pub fn apply(&self, preset: &str, video_id: &str) -> bool {
-        if !PRESETS.contains(&preset) {
+        if !is_deck_preset(preset) {
             return false;
         }
         let mut videos = self.lock();
@@ -60,13 +63,21 @@ pub fn spawn_deck_listener(
     Ok(std::thread::spawn(move || listen(&socket, &decks, &refs)))
 }
 
+fn is_deck_preset(preset: &str) -> bool {
+    PRESETS.contains(&preset)
+}
+
 fn listen(socket: &UdpSocket, decks: &Decks, refs: &RefStore) {
     let mut buf = [0u8; MAX_DATAGRAM];
     loop {
-        let Ok((len, _src)) = socket.recv_from(&mut buf) else {
-            continue;
-        };
-        handle_datagram(&buf[..len], decks, refs);
+        match socket.recv_from(&mut buf) {
+            Ok((len, _src)) => handle_datagram(&buf[..len], decks, refs),
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(err) => {
+                output::print_error(&format!("deck listener: {err}"));
+                std::thread::sleep(RECV_ERROR_BACKOFF);
+            }
+        }
     }
 }
 
@@ -74,6 +85,9 @@ fn handle_datagram(buf: &[u8], decks: &Decks, refs: &RefStore) {
     let Some((preset, video_id)) = decode_deck_message(buf) else {
         return;
     };
+    if !is_deck_preset(&preset) {
+        return;
+    }
     decks.apply(&preset, &video_id);
     if !video_id.is_empty() {
         refs.request(&video_id);
@@ -170,6 +184,25 @@ mod tests {
             || decks.loaded() == vec![("P1".into(), ID.into())]
         ));
         assert!(wait_until(|| fetched.load(Ordering::SeqCst) == 1));
+    }
+
+    #[test]
+    fn unknown_preset_datagram_triggers_no_fetch() {
+        let fetched = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&fetched);
+        let refs = RefStore::with_fetcher(Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(Features {
+                frames: 0,
+                data: vec![],
+            })
+        }));
+        let decks = Decks::new();
+        let buf = encode_deck_message("P5", ID).unwrap();
+        handle_datagram(&buf, &decks, &refs);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(fetched.load(Ordering::SeqCst), 0);
+        assert!(decks.loaded().is_empty());
     }
 
     #[test]
