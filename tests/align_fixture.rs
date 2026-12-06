@@ -1,6 +1,7 @@
 use std::process::Command;
-use ziti::sync::align::locate;
+use ziti::sync::align::{locate, Located};
 use ziti::sync::features::{features, Features, SR};
+use ziti::sync::tracker::{Observation, Tracker, Verdict, MIN_MARGIN, MIN_SCORE};
 
 const QUERY_SECS: f64 = 6.0;
 const TOLERANCE_SECS: f64 = 0.03;
@@ -148,12 +149,39 @@ fn locates_dj_tempo_changes_within_120ms() {
     }
 }
 
-const NEGATIVE_SCORE_LIMIT: f64 = 0.30;
-const NEGATIVE_WATCH_SCORE: f64 = 0.25;
+const SLIDE_SECS: f64 = 2.0;
+
+fn window_starts(samples: usize) -> Vec<f64> {
+    let total = samples as f64 / f64::from(SR);
+    (0..)
+        .map(|i| f64::from(i) * SLIDE_SECS)
+        .take_while(|start| start + QUERY_SECS <= total)
+        .collect()
+}
+
+fn window(samples: &[f32], start: f64) -> &[f32] {
+    let from = (start * f64::from(SR)) as usize;
+    &samples[from..from + (QUERY_SECS * f64::from(SR)) as usize]
+}
+
+fn print_candidate(path: &str, start: f64, found: &Located) {
+    if found.score < MIN_SCORE {
+        return;
+    }
+    let eligible = if found.margin >= MIN_MARGIN {
+        "  <- eligible"
+    } else {
+        ""
+    };
+    println!(
+        "NEG {path} @{start}: rate {:.3} score {:.3} margin {:.3}{eligible}",
+        found.rate, found.score, found.margin
+    );
+}
 
 #[test]
 #[ignore = "needs ffmpeg, ZITI_ALIGN_NEG_REF=<file> and ZITI_ALIGN_NEG_QUERIES=<file:file:…>"]
-fn other_songs_score_below_the_negative_limit() {
+fn other_songs_never_lock_the_tracker() {
     let (Ok(reference_path), Ok(queries)) = (
         std::env::var("ZITI_ALIGN_NEG_REF"),
         std::env::var("ZITI_ALIGN_NEG_QUERIES"),
@@ -163,22 +191,20 @@ fn other_songs_score_below_the_negative_limit() {
     };
     let reference = features(&decode(&reference_path, 0.0, 1.0e6, None));
     for path in queries.split(':').filter(|p| !p.is_empty()) {
-        for start in [40.0, 90.0] {
-            let found =
-                locate(&reference, &features(&query_samples(path, start, None))).expect("located");
-            let watch = if found.score >= NEGATIVE_WATCH_SCORE {
-                "  <- above MIN_SCORE"
-            } else {
-                ""
-            };
-            println!(
-                "NEG {path} @{start}: rate {:.3} score {:.3} margin {:.3}{watch}",
-                found.rate, found.score, found.margin
-            );
+        let samples = decode(path, 0.0, 1.0e6, None);
+        let mut tracker = Tracker::new();
+        for start in window_starts(samples.len()) {
+            let located = locate(&reference, &features(window(&samples, start)));
+            if let Some(found) = &located {
+                print_candidate(path, start, found);
+            }
+            let verdict = tracker.observe(Observation {
+                located,
+                query_start: start,
+            });
             assert!(
-                found.score < NEGATIVE_SCORE_LIMIT,
-                "{path} @{start}: score {}",
-                found.score
+                !matches!(verdict, Verdict::Lock(_)),
+                "{path} @{start}: false lock {verdict:?}"
             );
         }
     }

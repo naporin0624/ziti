@@ -61,7 +61,8 @@ fn is_candidate(located: &Located) -> bool {
     located.score >= MIN_SCORE && located.margin >= MIN_MARGIN
 }
 
-/// Very slow or fast matches compare a short stretch of reference, so they alias more easily.
+/// Extreme rates alias more often: slow rates compress the query onto a short
+/// stretch of the reference, fast rates leave a low, flat score.
 pub fn observations_to_lock(rate: f64) -> usize {
     if rate < 0.5 {
         4
