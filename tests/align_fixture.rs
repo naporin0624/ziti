@@ -4,6 +4,9 @@ use ziti::sync::features::{features, Features, SR};
 
 const QUERY_SECS: f64 = 6.0;
 const TOLERANCE_SECS: f64 = 0.03;
+const WIDE_TOLERANCE_SECS: f64 = 0.12;
+const MAX_ATEMPO: f64 = 2.0;
+const MIN_ATEMPO: f64 = 0.5;
 const MIX_OFFSET_SECS: f64 = 60.0;
 
 fn decode(path: &str, start: f64, secs: f64, filter: Option<&str>) -> Vec<f32> {
@@ -30,9 +33,33 @@ fn decode(path: &str, start: f64, secs: f64, filter: Option<&str>) -> Vec<f32> {
 }
 
 fn query_samples(path: &str, start: f64, filter: Option<&str>) -> Vec<f32> {
-    let mut samples = decode(path, start, QUERY_SECS * 1.2, filter);
+    tempo_query_samples(path, start, 1.2, filter)
+}
+
+fn tempo_query_samples(path: &str, start: f64, tempo: f64, filter: Option<&str>) -> Vec<f32> {
+    let mut samples = decode(path, start, QUERY_SECS * tempo + 1.0, filter);
     samples.truncate((QUERY_SECS * f64::from(SR)) as usize);
     samples
+}
+
+/// ffmpeg's atempo accepts 0.5..=2.0 per filter, so larger factors are chained.
+fn atempo_chain(tempo: f64) -> String {
+    let mut stages = Vec::new();
+    let mut rest = tempo;
+    while rest > MAX_ATEMPO {
+        stages.push(MAX_ATEMPO);
+        rest /= MAX_ATEMPO;
+    }
+    while rest < MIN_ATEMPO {
+        stages.push(MIN_ATEMPO);
+        rest /= MIN_ATEMPO;
+    }
+    stages.push(rest);
+    stages
+        .iter()
+        .map(|s| format!("atempo={s}"))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn mix_half(samples: &[f32], other: &[f32]) -> Vec<f32> {
@@ -44,13 +71,23 @@ fn mix_half(samples: &[f32], other: &[f32]) -> Vec<f32> {
 }
 
 fn assert_located(reference: &Features, truth: f64, label: &str, query: &[f32]) {
+    assert_located_within(reference, truth, label, query, TOLERANCE_SECS);
+}
+
+fn assert_located_within(
+    reference: &Features,
+    truth: f64,
+    label: &str,
+    query: &[f32],
+    tolerance: f64,
+) {
     let found = locate(reference, &features(query)).expect("located");
     let err = found.pos - truth;
     println!(
         "{label}: truth {truth:.2} pos {:.2} err {err:+.3} rate {:.3} score {:.3} margin {:.3}",
         found.pos, found.rate, found.score, found.margin
     );
-    assert!(err.abs() <= TOLERANCE_SECS, "{label}: err {err}");
+    assert!(err.abs() <= tolerance, "{label}: err {err}");
 }
 
 #[test]
@@ -80,4 +117,33 @@ fn locates_synthetic_cases_within_30ms() {
     let other = decode(&path, MIX_OFFSET_SECS, QUERY_SECS, None);
     let mixed = mix_half(&query_samples(&path, 50.0, None), &other);
     assert_located(&reference, 50.0, "mix 50/50", &mixed);
+}
+
+#[test]
+fn atempo_chain_splits_factors_outside_one_filters_range() {
+    assert_eq!(atempo_chain(1.25), "atempo=1.25");
+    assert_eq!(atempo_chain(3.0), "atempo=2,atempo=1.5");
+    assert_eq!(atempo_chain(0.25), "atempo=0.5,atempo=0.5");
+}
+
+#[test]
+#[ignore = "needs ffmpeg and ZITI_ALIGN_FIXTURE=<audio file>"]
+fn locates_dj_tempo_changes_within_120ms() {
+    let Ok(path) = std::env::var("ZITI_ALIGN_FIXTURE") else {
+        eprintln!("ZITI_ALIGN_FIXTURE is not set; skipping");
+        return;
+    };
+    let reference = features(&decode(&path, 0.0, 1.0e6, None));
+    for tempo in [0.5, 1.25, 1.5, 2.0, 3.0] {
+        let filter = atempo_chain(tempo);
+        for truth in [40.0, 90.0] {
+            assert_located_within(
+                &reference,
+                truth,
+                &format!("tempo {tempo} @{truth}"),
+                &tempo_query_samples(&path, truth, tempo, Some(&filter)),
+                WIDE_TOLERANCE_SECS,
+            );
+        }
+    }
 }

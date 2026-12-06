@@ -1,14 +1,17 @@
-use super::features::{frames_to_secs, Features, BANDS, HOP, SR};
+use super::features::{frames_to_secs, Features, BANDS, HOP, NFFT, SR};
 use rustfft::{num_complex::Complex, Fft, FftPlanner};
 use std::cell::RefCell;
 use std::sync::Arc;
 
 const RUNNER_UP_EXCLUSION_SECS: f64 = 2.0;
-const COARSE_RATES_PERCENT: std::ops::RangeInclusive<u32> = 92..=108;
-const REFINE_STEPS: i32 = 4;
-const REFINE_STEP: f64 = 0.002;
+const MIN_RATE: f64 = 0.25;
+const MAX_RATE: f64 = 4.0;
+const RATE_STEP: f64 = 1.03;
+const FINE_RATES: usize = 13;
+const COARSE_KEEP: usize = 3;
+const BLUR_FRAMES: usize = 9;
+const DECIMATE: usize = 4;
 const ENERGY_FLOOR: f64 = 1e-9;
-const MAX_STRETCH: f64 = 1.1;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Located {
@@ -24,12 +27,32 @@ struct Candidate {
     best: usize,
 }
 
+impl Candidate {
+    fn score(&self) -> f64 {
+        self.scores[self.best]
+    }
+}
+
 struct ReferenceSpectra {
     size: usize,
-    bands: Vec<Vec<Complex<f32>>>,
+    pairs: Vec<Vec<Complex<f32>>>,
     energy_prefix: Vec<f64>,
     forward: Arc<dyn Fft<f32>>,
     inverse: Arc<dyn Fft<f32>>,
+}
+
+/// Correlation of one reference against queries stretched to at most `capacity` frames.
+struct Searcher {
+    frames: usize,
+    capacity: usize,
+    spectra: ReferenceSpectra,
+}
+
+/// A reference prepared for queries of up to `query_frames` frames.
+pub struct Matcher {
+    query_frames: usize,
+    full: Searcher,
+    coarse: Searcher,
 }
 
 thread_local! {
@@ -58,30 +81,31 @@ fn frame_energy_prefix(features: &Features) -> Vec<f64> {
         .collect()
 }
 
-fn band_spectrum(
+/// Two real bands packed as one complex signal: the real part of the packed
+/// cross-correlation is the sum of both bands' correlations.
+fn band_pair_spectrum(
     features: &Features,
-    band: usize,
+    pair: usize,
     size: usize,
     fft: &Arc<dyn Fft<f32>>,
 ) -> Vec<Complex<f32>> {
     let mut buf = vec![Complex::new(0.0, 0.0); size];
     for (slot, row) in buf.iter_mut().zip(features.data.chunks(BANDS)) {
-        slot.re = row[band];
+        *slot = Complex::new(row[2 * pair], row[2 * pair + 1]);
     }
     fft.process(&mut buf);
     buf
 }
 
 impl ReferenceSpectra {
-    fn new(reference: &Features, max_query_frames: usize) -> Self {
-        let size = (reference.frames + max_query_frames).next_power_of_two();
+    fn new(reference: &Features, size: usize) -> Self {
         let (forward, inverse) = plans(size);
-        let bands = (0..BANDS)
-            .map(|band| band_spectrum(reference, band, size, &forward))
+        let pairs = (0..BANDS / 2)
+            .map(|pair| band_pair_spectrum(reference, pair, size, &forward))
             .collect();
         Self {
             size,
-            bands,
+            pairs,
             energy_prefix: frame_energy_prefix(reference),
             forward,
             inverse,
@@ -90,8 +114,8 @@ impl ReferenceSpectra {
 
     fn correlation_sums(&self, query: &Features) -> Vec<Complex<f32>> {
         let mut acc = vec![Complex::new(0.0, 0.0); self.size];
-        for (band, reference) in self.bands.iter().enumerate() {
-            let spectrum = band_spectrum(query, band, self.size, &self.forward);
+        for (pair, reference) in self.pairs.iter().enumerate() {
+            let spectrum = band_pair_spectrum(query, pair, self.size, &self.forward);
             for ((slot, r), q) in acc.iter_mut().zip(reference).zip(&spectrum) {
                 *slot += r * q.conj();
             }
@@ -138,6 +162,52 @@ pub fn stretch(query: &Features, rate: f64) -> Features {
     Features { frames, data }
 }
 
+/// Box blur of `BLUR_FRAMES` (zero outside the edges), keeping every `DECIMATE`th frame.
+pub fn coarsen(features: &Features) -> Features {
+    let half = BLUR_FRAMES / 2;
+    let frames = features.frames.div_ceil(DECIMATE);
+    let data = (0..frames)
+        .flat_map(|i| {
+            let centre = i * DECIMATE;
+            let lo = centre.saturating_sub(half);
+            let hi = (centre + half + 1).min(features.frames);
+            (0..BANDS).map(move |band| {
+                let sum: f32 = (lo..hi).map(|j| features.data[j * BANDS + band]).sum();
+                sum / BLUR_FRAMES as f32
+            })
+        })
+        .collect();
+    Features { frames, data }
+}
+
+fn geomspace(lo: f64, hi: f64, count: usize) -> impl Iterator<Item = f64> {
+    let last = count.saturating_sub(1).max(1) as f64;
+    (0..count).map(move |i| lo * (hi / lo).powf(i as f64 / last))
+}
+
+pub fn coarse_rates() -> impl Iterator<Item = f64> {
+    let count = ((MAX_RATE / MIN_RATE).ln() / RATE_STEP.ln()) as usize + 1;
+    geomspace(MIN_RATE, MAX_RATE, count)
+}
+
+pub fn fine_rates(center: f64) -> impl Iterator<Item = f64> {
+    geomspace(center / RATE_STEP, center * RATE_STEP, FINE_RATES)
+}
+
+fn max_searched_rate() -> f64 {
+    MAX_RATE * RATE_STEP
+}
+
+fn max_stretched_frames(query_frames: usize) -> usize {
+    (query_frames as f64 * max_searched_rate()).ceil() as usize + 1
+}
+
+/// Frames are analysed by their window centre, so a stretched query lands
+/// `(rate - 1) × NFFT / 2` samples late; this undoes that offset.
+fn window_centre_offset_secs(rate: f64) -> f64 {
+    (rate - 1.0) * (NFFT / 2) as f64 / f64::from(SR)
+}
+
 fn argmax_first(scores: &[f64]) -> usize {
     scores
         .iter()
@@ -145,39 +215,40 @@ fn argmax_first(scores: &[f64]) -> usize {
         .fold(0, |best, (i, &s)| if s > scores[best] { i } else { best })
 }
 
-fn candidate(
-    spectra: &ReferenceSpectra,
-    reference: &Features,
-    query: &Features,
-    rate: f64,
-) -> Option<Candidate> {
-    let stretched = stretch(query, rate);
-    if stretched.frames == 0 || stretched.frames > reference.frames {
-        return None;
+impl Searcher {
+    fn new(reference: &Features, query_frames: usize) -> Self {
+        let capacity = max_stretched_frames(query_frames);
+        let size = (reference.frames + capacity).next_power_of_two();
+        Self {
+            frames: reference.frames,
+            capacity,
+            spectra: ReferenceSpectra::new(reference, size),
+        }
     }
-    let scores = spectra.scores(reference.frames, &stretched);
-    let best = argmax_first(&scores);
-    Some(Candidate { rate, scores, best })
+
+    fn candidate(&self, query: &Features, rate: f64) -> Option<Candidate> {
+        let stretched = stretch(query, rate);
+        debug_assert!(
+            stretched.frames <= self.capacity,
+            "stretched query of {} frames exceeds the FFT capacity {}",
+            stretched.frames,
+            self.capacity
+        );
+        if stretched.frames == 0 || stretched.frames > self.frames {
+            return None;
+        }
+        let scores = self.spectra.scores(self.frames, &stretched);
+        let best = argmax_first(&scores);
+        Some(Candidate { rate, scores, best })
+    }
 }
 
 fn better(current: Option<Candidate>, next: Option<Candidate>) -> Option<Candidate> {
     match (current, next) {
-        (Some(a), Some(b)) if b.scores[b.best] > a.scores[a.best] => Some(b),
+        (Some(a), Some(b)) if b.score() > a.score() => Some(b),
         (None, b) => b,
         (a, _) => a,
     }
-}
-
-fn best_of(
-    spectra: &ReferenceSpectra,
-    reference: &Features,
-    query: &Features,
-    rates: impl IntoIterator<Item = f64>,
-    seed: Option<Candidate>,
-) -> Option<Candidate> {
-    rates.into_iter().fold(seed, |best, rate| {
-        better(best, candidate(spectra, reference, query, rate))
-    })
 }
 
 fn runner_up(scores: &[f64], best: usize) -> f64 {
@@ -194,38 +265,72 @@ fn runner_up(scores: &[f64], best: usize) -> f64 {
         .unwrap_or(0.0)
 }
 
-fn coarse_rates() -> impl Iterator<Item = f64> {
-    COARSE_RATES_PERCENT.map(|percent| f64::from(percent) / 100.0)
+fn top_rates(scored: Vec<(f64, f64)>, keep: usize) -> Vec<f64> {
+    let mut scored = scored;
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    scored
+        .into_iter()
+        .take(keep)
+        .map(|(_, rate)| rate)
+        .collect()
 }
 
-fn fine_rates(center: f64) -> impl Iterator<Item = f64> {
-    (-REFINE_STEPS..=REFINE_STEPS)
-        .filter(|&i| i != 0)
-        .map(move |i| center + f64::from(i) * REFINE_STEP)
-}
-
-pub fn locate(reference: &Features, query: &Features) -> Option<Located> {
-    if query.frames == 0 || reference.frames < query.frames {
-        return None;
-    }
-    let max_query_frames = (query.frames as f64 * MAX_STRETCH).ceil() as usize;
-    let spectra = ReferenceSpectra::new(reference, max_query_frames);
-    let coarse = best_of(&spectra, reference, query, coarse_rates(), None)?;
-    let center = coarse.rate;
-    let best = best_of(&spectra, reference, query, fine_rates(center), Some(coarse))?;
-    let score = best.scores[best.best];
-    Some(Located {
-        pos: frames_to_secs(best.best),
+fn to_located(best: &Candidate) -> Located {
+    let score = best.score();
+    Located {
+        pos: frames_to_secs(best.best) - window_centre_offset_secs(best.rate),
         rate: best.rate,
         score,
         margin: score - runner_up(&best.scores, best.best),
-    })
+    }
+}
+
+impl Matcher {
+    pub fn new(reference: &Features, query_frames: usize) -> Self {
+        let coarse = coarsen(reference);
+        Self {
+            query_frames,
+            full: Searcher::new(reference, query_frames),
+            coarse: Searcher::new(&coarse, query_frames.div_ceil(DECIMATE)),
+        }
+    }
+
+    pub fn fits(&self, query: &Features) -> bool {
+        query.frames <= self.query_frames
+    }
+
+    fn coarse_candidates(&self, query: &Features) -> Vec<f64> {
+        let coarse = coarsen(query);
+        let scored = coarse_rates()
+            .filter_map(|rate| self.coarse.candidate(&coarse, rate))
+            .map(|c| (c.score(), c.rate))
+            .collect();
+        top_rates(scored, COARSE_KEEP)
+    }
+
+    pub fn locate(&self, query: &Features) -> Option<Located> {
+        if query.frames == 0 || !self.fits(query) {
+            return None;
+        }
+        let best = self
+            .coarse_candidates(query)
+            .into_iter()
+            .flat_map(fine_rates)
+            .fold(None, |best, rate| {
+                better(best, self.full.candidate(query, rate))
+            })?;
+        Some(to_located(&best))
+    }
+}
+
+pub fn locate(reference: &Features, query: &Features) -> Option<Located> {
+    Matcher::new(reference, query.frames).locate(query)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sync::features::{features, BANDS, HOP, SR};
+    use crate::sync::features::{features, BANDS, HOP, NFFT, SR};
 
     struct Lcg(u64);
 
@@ -300,6 +405,28 @@ mod tests {
         assert!((found.pos - start_secs()).abs() < 0.03, "pos {}", found.pos);
     }
 
+    fn locate_resampled(rate: f64) -> Located {
+        let signal = click_train(60.0);
+        let reference = features(&signal);
+        let source = slice_secs(&signal, START_FRAME, 6.0 * rate);
+        let query = features(&resample_samples(source, rate));
+        locate(&reference, &query).expect("located")
+    }
+
+    #[test]
+    fn locates_query_played_twice_as_fast() {
+        let found = locate_resampled(2.0);
+        assert!((found.rate - 2.0).abs() < 0.01, "rate {}", found.rate);
+        assert!((found.pos - start_secs()).abs() < 0.05, "pos {}", found.pos);
+    }
+
+    #[test]
+    fn locates_query_played_at_half_speed() {
+        let found = locate_resampled(0.5);
+        assert!((found.rate - 0.5).abs() < 0.01, "rate {}", found.rate);
+        assert!((found.pos - start_secs()).abs() < 0.05, "pos {}", found.pos);
+    }
+
     #[test]
     fn silent_query_scores_zero_not_nan() {
         let reference = features(&click_train(30.0));
@@ -310,10 +437,62 @@ mod tests {
     }
 
     #[test]
-    fn reference_shorter_than_query_is_none() {
-        let reference = features(&click_train(4.0));
+    fn reference_shorter_than_the_slowest_stretch_is_none() {
+        let reference = features(&click_train(1.0));
         let query = features(&click_train(6.0));
         assert!(locate(&reference, &query).is_none());
+    }
+
+    #[test]
+    fn a_query_longer_than_the_matcher_was_built_for_is_none() {
+        let signal = click_train(30.0);
+        let matcher = Matcher::new(&features(&signal), 100);
+        let query = features(slice_secs(&signal, 0, 6.0));
+        assert!(!matcher.fits(&query));
+        assert!(matcher.locate(&query).is_none());
+    }
+
+    #[test]
+    fn coarse_rates_span_a_quarter_to_four_in_3_percent_steps() {
+        let rates: Vec<f64> = coarse_rates().collect();
+        assert_eq!(rates.len(), 94);
+        assert!((rates[0] - 0.25).abs() < 1e-12);
+        assert!((rates[93] - 4.0).abs() < 1e-12);
+        let ratio = rates[1] / rates[0];
+        assert!((ratio - 1.03).abs() < 1e-3, "ratio {ratio}");
+    }
+
+    #[test]
+    fn fine_rates_are_13_around_the_center_within_3_percent() {
+        let rates: Vec<f64> = fine_rates(2.0).collect();
+        assert_eq!(rates.len(), 13);
+        assert!((rates[0] - 2.0 / 1.03).abs() < 1e-12);
+        assert!((rates[6] - 2.0).abs() < 1e-12);
+        assert!((rates[12] - 2.0 * 1.03).abs() < 1e-12);
+    }
+
+    #[test]
+    fn coarsen_blurs_with_zero_padded_edges_and_keeps_every_fourth_frame() {
+        let input = Features {
+            frames: 10,
+            data: (0..10 * BANDS).map(|i| (i / BANDS) as f32).collect(),
+        };
+        let coarse = coarsen(&input);
+        assert_eq!(coarse.frames, 3);
+        assert_eq!(coarse.data.len(), 3 * BANDS);
+        let expect = |frames: std::ops::Range<usize>| frames.sum::<usize>() as f32 / 9.0;
+        assert!((coarse.data[0] - expect(0..5)).abs() < 1e-6);
+        assert!((coarse.data[BANDS] - expect(0..9)).abs() < 1e-6);
+        assert!((coarse.data[2 * BANDS] - expect(4..10)).abs() < 1e-6);
+        assert!((coarse.data[2 * BANDS + 5] - expect(4..10)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn window_centre_offset_is_zero_at_unit_rate_and_scales_with_rate() {
+        assert_eq!(window_centre_offset_secs(1.0), 0.0);
+        let half_window = (NFFT / 2) as f64 / f64::from(SR);
+        assert!((window_centre_offset_secs(2.0) - half_window).abs() < 1e-12);
+        assert!((window_centre_offset_secs(0.5) + half_window / 2.0).abs() < 1e-12);
     }
 
     #[test]
@@ -329,5 +508,25 @@ mod tests {
         assert!((longer.data[5 * BANDS] - 3.0).abs() < 1e-6);
         assert!((longer.data[BANDS] - 0.6).abs() < 1e-5);
         assert_eq!(stretch(&query, 1.0).data, query.data);
+    }
+
+    #[test]
+    #[ignore = "timing; run with --release -- --ignored --nocapture"]
+    fn times_one_locate_on_a_180s_reference() {
+        let signal = click_train(180.0);
+        let reference = features(&signal);
+        let query = features(slice_secs(&signal, START_FRAME, 6.0));
+        let started = std::time::Instant::now();
+        let matcher = Matcher::new(&reference, query.frames);
+        let prepared = started.elapsed();
+        let found = matcher.locate(&query).expect("located");
+        let cold = started.elapsed();
+        let warm_start = std::time::Instant::now();
+        matcher.locate(&query).expect("located");
+        let warm = warm_start.elapsed();
+        println!(
+            "180 s reference: prepare {prepared:?}, cold locate {cold:?}, warm locate {warm:?}, pos {:.2}",
+            found.pos
+        );
     }
 }
