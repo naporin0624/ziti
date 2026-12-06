@@ -273,8 +273,8 @@ Requirements: `yt-dlp` and `ffmpeg` on `PATH`. Building on Linux also needs
 `libasound2-dev`.
 
 `--sync` is not supported in the Docker image yet: the image has neither
-`yt-dlp` nor `ffmpeg`, and the compose setup neither routes a recording input
-for `--sync` nor publishes the deck port. Run it natively.
+`yt-dlp` nor `ffmpeg`, the compose setup does not publish the deck port, and
+recording for `--sync` inside the container is untested. Run it natively.
 
 By default the deck announcements are received only from the same machine
 (`--deck-listen-host 127.0.0.1`). To receive them from Cannelloni on another
