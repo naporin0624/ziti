@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
-const RING_SECS: usize = 30;
+pub const RING_SECS: usize = 30;
 
 pub struct Ring {
     samples: VecDeque<f32>,
@@ -36,6 +36,10 @@ impl Ring {
         self.samples.drain(..overflow);
         self.samples.extend(&samples[samples.len() - keep..]);
         self.end_time = end_time;
+    }
+
+    pub fn end_time(&self) -> f64 {
+        self.end_time
     }
 
     pub fn last(&self, secs: f64) -> Option<(Vec<f32>, f64)> {

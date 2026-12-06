@@ -220,7 +220,7 @@ ziti --list
 # (exits non-zero if nothing is recognized)
 ziti
 
-# Watch: send on every newly recognized song; an immediate repeat is skipped.
+# Watch: send once a song is recognized twice in a row; no resend until another song intervenes.
 # Stop with Ctrl-C.
 ziti --watch -d "<device name / UID>"
 
@@ -243,7 +243,7 @@ reinstall, so checking `--list` each time is more robust than hardcoding one.
 |------|---------|-------------|
 | `-l, --list` | — | List audio devices and exit |
 | `-d, --device <NAME>` | system default | Audio device to use (passed to songrec `-d`) |
-| `--watch` | off | Keep listening; send on every new song (consecutive duplicates skipped) |
+| `--watch` | off | Keep listening; send once a song is recognized twice in a row |
 | `-i, --interval <SEC>` | 10 | Seconds between Shazam requests (songrec `-i`) |
 | `--format <TMPL>` | `{artist} - {title}` | Template for the sent string (`{artist}`, `{title}`, `{offset}` are substituted) |
 | `--osc-host <HOST>` | 127.0.0.1 | OSC destination host |
@@ -252,6 +252,41 @@ reinstall, so checking `--list` each time is more robust than hardcoding one.
 | `--osc-offset-address <ADDR>` | /ziti/offset | OSC address pattern for the in-track offset float |
 | `--no-osc-offset` | off | Do not send the in-track offset float |
 | `--dry-run` | off | Print the message instead of sending it |
+| `--sync` | off | Follow the deck playback position by matching the recorded audio (see below); combinable with `--watch` |
+| `--sync-device <NAME>` | system default input | Input device for `--sync` (a cpal device name) |
+| `--deck-listen-port <PORT>` | 9101 | UDP port on which Cannelloni announces the deck videos |
+| `--sync-window <SEC>` | 6 | Seconds of recent audio matched on each tick (0 < value ≤ 30) |
+| `--sync-interval <SEC>` | 2 | Seconds between ticks (> 0) |
+
+## Following deck positions (`--sync`)
+
+`--sync` records the DJ's audio continuously, aligns the most recent
+`--sync-window` seconds against the audio of each Cannelloni deck's YouTube
+video every `--sync-interval` seconds, and sends where in the video each deck
+is playing and how fast. It can run together with `--watch` (the song search
+then runs on its own thread; if either side fails, the error is printed and
+`ziti` exits non-zero).
+
+Requirements: `yt-dlp` and `ffmpeg` on `PATH`. Building on Linux also needs
+`libasound2-dev` (the Docker image already has it).
+
+| Direction | Address | Arguments |
+|-----------|---------|-----------|
+| Cannelloni → ziti (UDP 9101) | `/cannelloni/deck` | `string preset`, `string videoId` |
+| ziti → Cannelloni (default 127.0.0.1:9100) | `/cannelloni/sync` | `string preset`, `float pos` (seconds in the video), `float rate`, `float score` |
+
+A position is sent only after two consecutive matches agree, and then
+follows the prediction; a jump is accepted once two off-prediction matches
+agree with each other. In our tests the position error stays around ±0.02 s.
+It follows remixes that keep the original song's structure, and does not
+follow bootlegs that restructure it.
+
+The audio fetched with yt-dlp is used only for matching; only the extracted
+features are cached (under the directory `ziti` uses for its cache, the
+platform's cache directory).
+
+`--watch` now sends a search only after the same song has been recognized twice
+in a row, and then stays quiet until a different song intervenes.
 
 ## Output
 
@@ -291,14 +326,12 @@ in `--format` are unaffected.
   `--osc-offset-address` described above.
 - In `--watch` mode a send failure is logged as a warning and watching
   continues; one-shot mode exits non-zero on failure.
-- Duplicate detection compares the **formatted string**, so changing `--format`
-  also changes what counts as the same song.
+- Confirmation (twice in a row) compares the **formatted string**, so changing
+  `--format` also changes what counts as the same song.
 - `{offset}` in `--format` becomes the in-track position in seconds with one
   decimal (e.g. `88.6`), or an empty string when Shazam reports none. Because
-  duplicate detection keys on the rendered string, a format containing
-  `{offset}` re-sends the same song on every recognition cycle with the updated
-  offset — useful as a moving current-time signal, but it effectively disables
-  duplicate suppression.
+  confirmation keys on the rendered string, a format containing `{offset}`
+  rarely repeats and so is rarely sent.
 - songrec's own stderr logging is silenced; only `ziti`'s output is printed.
 
 ## Development

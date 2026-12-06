@@ -3,7 +3,9 @@ use clap::Parser;
 use std::io::IsTerminal;
 use ziti::cli::Cli;
 use ziti::settings::{Mode, Settings};
-use ziti::song::{Deduplicator, Song};
+use ziti::song::{Confirmer, Song};
+use ziti::sync::run::run_sync;
+use ziti::sync::run::SyncSettings;
 use ziti::{config, format, interactive, osc, output, songrec};
 
 fn handle_song(settings: &Settings, song: &Song) -> Result<()> {
@@ -43,28 +45,66 @@ fn handle_song(settings: &Settings, song: &Song) -> Result<()> {
     Ok(())
 }
 
-fn dispatch(settings: &Settings) -> Result<()> {
-    let device = settings.device.as_deref();
-    match settings.mode {
-        Mode::Watch => {
-            let mut dedup = Deduplicator::new();
-            let mut on_song = |song: Song| -> Result<()> {
-                // render once for the dedup key; handle_song renders again for sending —
-                // intentional duplicate: keeps handle_song self-contained for the one-shot path
-                let text = format::render(&settings.format, &song);
-                if dedup.is_new(&text) {
-                    if let Err(err) = handle_song(settings, &song) {
-                        output::print_error(&format!("{err:#}"));
-                    }
-                }
-                Ok(())
-            };
-            songrec::stream_listen(device, settings.interval, &mut on_song)
+fn watch(settings: &Settings) -> Result<()> {
+    let mut confirmer = Confirmer::new();
+    let mut on_song = |song: Song| -> Result<()> {
+        let key = format::render(&settings.format, &song);
+        if confirmer.is_confirmed(&key) {
+            if let Err(err) = handle_song(settings, &song) {
+                output::print_error(&format!("{err:#}"));
+            }
         }
-        Mode::Once => match songrec::recognize_once(device, settings.interval)? {
-            Some(song) => handle_song(settings, &song),
-            None => anyhow::bail!("no song recognized"),
-        },
+        Ok(())
+    };
+    songrec::stream_listen(settings.device.as_deref(), settings.interval, &mut on_song)
+}
+
+fn recognize_once(settings: &Settings) -> Result<()> {
+    match songrec::recognize_once(settings.device.as_deref(), settings.interval)? {
+        Some(song) => handle_song(settings, &song),
+        None => anyhow::bail!("no song recognized"),
+    }
+}
+
+fn run_search(settings: &Settings) -> Result<()> {
+    match settings.mode {
+        Mode::Watch => watch(settings),
+        Mode::Once => recognize_once(settings),
+    }
+}
+
+fn spawn_reporting(
+    tx: std::sync::mpsc::Sender<Result<()>>,
+    task: impl FnOnce() -> Result<()> + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("worker thread panicked")));
+        let _ = tx.send(outcome);
+    });
+}
+
+fn first_failure(results: impl Iterator<Item = Result<()>>) -> Result<()> {
+    results.collect::<Result<Vec<()>>>().map(|_| ())
+}
+
+fn run_search_and_sync(settings: &Settings, sync: &SyncSettings) -> Result<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (search_settings, sync_settings) = (settings.clone(), sync.clone());
+    spawn_reporting(tx.clone(), move || run_search(&search_settings));
+    spawn_reporting(tx, move || run_sync(&sync_settings));
+    first_failure(rx.iter())
+}
+
+fn dispatch(settings: &Settings) -> Result<()> {
+    if !settings.sync_enabled {
+        return run_search(settings);
+    }
+    let sync = settings.sync_settings()?;
+    if settings.runs_watch() {
+        run_search_and_sync(settings, &sync)
+    } else {
+        run_sync(&sync)
     }
 }
 
@@ -103,6 +143,23 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_failure_returns_the_first_error_and_stops_at_it() {
+        let results = vec![Ok(()), Err(anyhow::anyhow!("boom")), Ok(())];
+        assert_eq!(
+            first_failure(results.into_iter()).unwrap_err().to_string(),
+            "boom"
+        );
+        assert!(first_failure(vec![Ok(()), Ok(())].into_iter()).is_ok());
+    }
+
+    #[test]
+    fn a_panicking_task_is_reported_as_an_error() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn_reporting(tx, || panic!("x"));
+        assert!(rx.recv().unwrap().is_err());
+    }
 
     #[test]
     fn interactive_only_with_no_args_and_tty() {

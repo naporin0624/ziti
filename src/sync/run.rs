@@ -1,15 +1,16 @@
 use super::align::{locate, Located};
-use super::capture::{lock_ring, mono_now, open_input, Ring};
+use super::capture::{lock_ring, mono_now, open_input, Ring, RING_SECS};
 use super::decks::{spawn_deck_listener, Decks};
 use super::features::{features, Features};
 use super::reference::RefStore;
 use super::tracker::{Observation, Tracker, Verdict};
 use crate::{osc, output};
-use anyhow::Result;
+use anyhow::{bail, Result};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[derive(Debug, Clone)]
 pub struct SyncSettings {
     pub device: Option<String>,
     pub deck_port: u16,
@@ -18,6 +19,53 @@ pub struct SyncSettings {
     pub osc_host: String,
     pub osc_port: u16,
     pub dry_run: bool,
+}
+
+impl SyncSettings {
+    pub fn validate(&self) -> Result<()> {
+        if !(self.interval.is_finite() && self.interval > 0.0) {
+            bail!("--sync-interval must be a positive number of seconds");
+        }
+        if !(self.window > 0.0 && self.window <= RING_SECS as f64) {
+            bail!("--sync-window must be greater than 0 and at most {RING_SECS} seconds");
+        }
+        Ok(())
+    }
+}
+
+pub fn capture_is_stale(now: f64, end_time: f64, interval: f64) -> bool {
+    now - end_time > interval
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaleChange {
+    Unchanged,
+    Entered,
+    Resumed,
+}
+
+#[derive(Default)]
+pub struct StaleWatch {
+    stale: bool,
+}
+
+impl StaleWatch {
+    pub fn observe(&mut self, stale: bool) -> StaleChange {
+        let previous = std::mem::replace(&mut self.stale, stale);
+        match (previous, stale) {
+            (false, true) => StaleChange::Entered,
+            (true, false) => StaleChange::Resumed,
+            _ => StaleChange::Unchanged,
+        }
+    }
+}
+
+fn report_stale_change(change: StaleChange) {
+    match change {
+        StaleChange::Entered => output::print_error("sync: no audio from the input; paused"),
+        StaleChange::Resumed => eprintln!("sync: audio resumed"),
+        StaleChange::Unchanged => {}
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -135,9 +183,16 @@ fn run_tick(
     refs: &RefStore,
     ring: &Mutex<Ring>,
     trackers: &mut DeckTrackers,
+    stale_watch: &mut StaleWatch,
 ) {
     let loaded = decks.loaded();
-    let Some((samples, query_start)) = lock_ring(ring).last(cfg.window) else {
+    let (snapshot, end_time) = {
+        let guard = lock_ring(ring);
+        (guard.last(cfg.window), guard.end_time())
+    };
+    let stale = capture_is_stale(mono_now(), end_time, cfg.interval);
+    report_stale_change(stale_watch.observe(stale));
+    let Some((samples, query_start)) = snapshot.filter(|_| !stale) else {
         return;
     };
     let query = features(&samples);
@@ -159,15 +214,17 @@ pub fn run_sync(cfg: &SyncSettings) -> Result<()> {
 }
 
 pub fn run_sync_while(cfg: &SyncSettings, mut keep_running: impl FnMut() -> bool) -> Result<()> {
+    cfg.validate()?;
     let decks = Arc::new(Decks::new());
     let refs = Arc::new(RefStore::new());
     spawn_deck_listener(cfg.deck_port, Arc::clone(&decks), Arc::clone(&refs))?;
     let (_stream, ring) = open_input(cfg.device.as_deref())?;
     let mut trackers = DeckTrackers::new();
+    let mut stale_watch = StaleWatch::default();
     let mut deadline = mono_now() + cfg.interval;
     while keep_running() {
         std::thread::sleep(Duration::from_secs_f64((deadline - mono_now()).max(0.0)));
-        run_tick(cfg, &decks, &refs, &ring, &mut trackers);
+        run_tick(cfg, &decks, &refs, &ring, &mut trackers, &mut stale_watch);
         deadline = next_deadline(deadline, cfg.interval, mono_now());
     }
     Ok(())
@@ -294,6 +351,64 @@ mod tests {
         lock_on(trackers.tracker("P1", "aaa"));
         trackers.retain_loaded(&[deck("P2", "bbb")]);
         assert_eq!(follow_up(trackers.tracker("P1", "aaa")), Verdict::Reject);
+    }
+
+    fn settings(window: f64, interval: f64) -> SyncSettings {
+        SyncSettings {
+            device: None,
+            deck_port: 9101,
+            window,
+            interval,
+            osc_host: "127.0.0.1".into(),
+            osc_port: 9100,
+            dry_run: true,
+        }
+    }
+
+    #[test]
+    fn validate_accepts_the_defaults_and_the_ring_limit() {
+        assert!(settings(6.0, 2.0).validate().is_ok());
+        assert!(settings(RING_SECS as f64, 0.5).validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_bad_interval_and_window() {
+        for (window, interval) in [
+            (6.0, 0.0),
+            (6.0, -1.0),
+            (6.0, f64::NAN),
+            (6.0, f64::INFINITY),
+            (0.0, 2.0),
+            (-1.0, 2.0),
+            (RING_SECS as f64 + 1.0, 2.0),
+            (f64::NAN, 2.0),
+        ] {
+            assert!(
+                settings(window, interval).validate().is_err(),
+                "{window} {interval}"
+            );
+        }
+    }
+
+    #[test]
+    fn capture_is_stale_only_beyond_one_interval() {
+        assert!(!capture_is_stale(10.0, 9.0, 2.0));
+        assert!(!capture_is_stale(11.0, 9.0, 2.0));
+        assert!(capture_is_stale(11.1, 9.0, 2.0));
+    }
+
+    #[test]
+    fn stale_watch_reports_each_transition_once() {
+        let mut watch = StaleWatch::default();
+        let seen: Vec<_> = [false, true, true, true, false, false, true]
+            .into_iter()
+            .map(|stale| watch.observe(stale))
+            .collect();
+        use StaleChange::{Entered, Resumed, Unchanged};
+        assert_eq!(
+            seen,
+            [Unchanged, Entered, Unchanged, Unchanged, Resumed, Unchanged, Entered]
+        );
     }
 
     #[test]

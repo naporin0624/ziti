@@ -37,6 +37,12 @@ pub fn menu_items(s: &Settings) -> Vec<String> {
             if s.osc_offset_enabled { "on" } else { "off" }
         ),
         format!("{:<14}{}", "Dry run", if s.dry_run { "on" } else { "off" }),
+        format!(
+            "{:<14}{}",
+            "Sync",
+            if s.sync_enabled { "on" } else { "off" }
+        ),
+        format!("{:<14}{}", "Sync device", device_value(&s.sync_device)),
         QUIT_LABEL.to_string(),
     ]
 }
@@ -123,6 +129,26 @@ fn edit_offset_enabled(current: bool) -> Result<bool> {
         .interact()?)
 }
 
+fn edit_sync_enabled(current: bool) -> Result<bool> {
+    Ok(Confirm::new()
+        .with_prompt("Follow deck positions too (--sync)")
+        .default(current)
+        .interact()?)
+}
+
+fn edit_sync_device(current: Option<String>) -> Result<Option<String>> {
+    let entered: String = Input::new()
+        .with_prompt("Sync input device name (empty = system default)")
+        .allow_empty(true)
+        .with_initial_text(current.unwrap_or_default())
+        .interact_text()?;
+    Ok(if entered.is_empty() {
+        None
+    } else {
+        Some(entered)
+    })
+}
+
 fn edit_dry_run(current: bool) -> Result<bool> {
     Ok(Confirm::new()
         .with_prompt("Dry run (print only, don't send)")
@@ -153,6 +179,8 @@ pub fn run(mut settings: Settings) -> Result<Option<Settings>> {
             }
             9 => settings.osc_offset_enabled = edit_offset_enabled(settings.osc_offset_enabled)?,
             10 => settings.dry_run = edit_dry_run(settings.dry_run)?,
+            11 => settings.sync_enabled = edit_sync_enabled(settings.sync_enabled)?,
+            12 => settings.sync_device = edit_sync_device(settings.sync_device)?,
             _ => return Ok(None),
         }
     }
@@ -166,14 +194,16 @@ mod tests {
     #[test]
     fn menu_items_has_run_fields_and_quit_in_order() {
         let items = menu_items(&Settings::default());
-        assert_eq!(items.len(), 12);
+        assert_eq!(items.len(), 14);
         assert_eq!(items[0], "▶ Run");
         assert_eq!(items[1], "Mode          Watch");
         assert_eq!(items[2], "Device        (none)");
         assert_eq!(items[3], "Interval      10s");
         assert_eq!(items[8], "OSC offset    /ziti/offset");
         assert_eq!(items[9], "Offset send   on");
-        assert_eq!(items[11], "Quit");
+        assert_eq!(items[11], "Sync          off");
+        assert_eq!(items[12], "Sync device   (none)");
+        assert_eq!(items[13], "Quit");
     }
 
     #[test]
@@ -184,6 +214,8 @@ mod tests {
             osc_offset_address: "/myapp/offset".to_string(),
             osc_offset_enabled: false,
             dry_run: true,
+            sync_enabled: true,
+            sync_device: Some("Loop".to_string()),
             ..Settings::default()
         };
         let items = menu_items(&s);
@@ -192,5 +224,7 @@ mod tests {
         assert_eq!(items[8], "OSC offset    /myapp/offset");
         assert_eq!(items[9], "Offset send   off");
         assert_eq!(items[10], "Dry run       on");
+        assert_eq!(items[11], "Sync          on");
+        assert_eq!(items[12], "Sync device   Loop");
     }
 }

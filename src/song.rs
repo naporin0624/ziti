@@ -12,28 +12,35 @@ pub struct Device {
     pub name: String,
 }
 
-/// Suppresses consecutive identical OSC sends. Keyed on the rendered string so
-/// that two distinct tracks collapsing to the same text under the active
-/// `--format` are still treated as one.
-pub struct Deduplicator {
+/// Passes a song once it has been observed twice in a row, then stays quiet
+/// until a different key intervenes. Keyed on the rendered string so that two
+/// distinct tracks collapsing to the same text under `--format` count as one.
+pub struct Confirmer {
     last: Option<String>,
+    confirmed: bool,
 }
 
-impl Deduplicator {
+impl Confirmer {
     pub fn new() -> Self {
-        Deduplicator { last: None }
+        Confirmer {
+            last: None,
+            confirmed: false,
+        }
     }
 
-    pub fn is_new(&mut self, key: &str) -> bool {
-        if self.last.as_deref() == Some(key) {
+    pub fn is_confirmed(&mut self, key: &str) -> bool {
+        if self.last.as_deref() != Some(key) {
+            self.last = Some(key.to_string());
+            self.confirmed = false;
             return false;
         }
-        self.last = Some(key.to_string());
-        true
+        let first_confirmation = !self.confirmed;
+        self.confirmed = true;
+        first_confirmation
     }
 }
 
-impl Default for Deduplicator {
+impl Default for Confirmer {
     fn default() -> Self {
         Self::new()
     }
@@ -43,31 +50,26 @@ impl Default for Deduplicator {
 mod tests {
     use super::*;
 
-    #[test]
-    fn first_key_is_new() {
-        let mut d = Deduplicator::new();
-        assert!(d.is_new("A - B"));
+    fn run(keys: &[&str]) -> Vec<bool> {
+        let mut c = Confirmer::new();
+        keys.iter().map(|k| c.is_confirmed(k)).collect()
     }
 
     #[test]
-    fn immediate_repeat_is_not_new() {
-        let mut d = Deduplicator::new();
-        d.is_new("A - B");
-        assert!(!d.is_new("A - B"));
+    fn confirms_on_the_second_consecutive_observation_only_once() {
+        assert_eq!(
+            run(&["A", "A", "A", "B", "A", "A"]),
+            vec![false, true, false, false, false, true]
+        );
     }
 
     #[test]
-    fn changed_key_is_new_again() {
-        let mut d = Deduplicator::new();
-        d.is_new("A - B");
-        assert!(d.is_new("C - D"));
+    fn a_single_observation_is_never_confirmed() {
+        assert_eq!(run(&["A", "B", "C"]), vec![false, false, false]);
     }
 
     #[test]
-    fn same_key_after_change_is_new() {
-        let mut d = Deduplicator::new();
-        d.is_new("A - B");
-        d.is_new("C - D");
-        assert!(d.is_new("A - B"));
+    fn a_confirmed_song_stays_quiet_while_it_continues() {
+        assert_eq!(run(&["A", "A", "A", "A"]), vec![false, true, false, false]);
     }
 }
