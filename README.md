@@ -288,9 +288,16 @@ then make `ziti` download a YouTube video's audio by sending it a video ID.
 
 A position is sent only after two consecutive matches agree, and then
 follows the prediction; a jump is accepted once two off-prediction matches
-agree with each other. In our tests the position error stays around ±0.02 s.
-It follows remixes that keep the original song's structure, and does not
-follow bootlegs that restructure it.
+agree with each other. Playback speeds from 0.25× to 4.0× are searched;
+matching is reliable up to about 3×, and 4× only sometimes locks. In our tests
+the position error stays around ±0.02 s near normal speed and within about
+±0.1 s at 0.25×–3×. It follows remixes that keep the original song's
+structure, and does not follow bootlegs that restructure it.
+
+While running, each deck prints one line whenever its state changes, for
+example `P1: fetching <videoId>`, `P1: reference ready`,
+`P1: searching (no match)`, `P1: locked ×1.25`, and `P1: lost` (a locked deck
+that no match has confirmed for three ticks in a row).
 
 The audio fetched with yt-dlp is used only for matching; only the extracted
 features are cached (under the directory `ziti` uses for its cache, the
