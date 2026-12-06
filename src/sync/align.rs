@@ -10,6 +10,7 @@ const REFINE_STEP: f64 = 0.002;
 const ENERGY_FLOOR: f64 = 1e-9;
 const MAX_STRETCH: f64 = 1.1;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Located {
     pub pos: f64,
     pub rate: f64,
