@@ -1,0 +1,332 @@
+use super::features::{frames_to_secs, Features, BANDS, HOP, SR};
+use rustfft::{num_complex::Complex, Fft, FftPlanner};
+use std::cell::RefCell;
+use std::sync::Arc;
+
+const RUNNER_UP_EXCLUSION_SECS: f64 = 2.0;
+const COARSE_RATES_PERCENT: std::ops::RangeInclusive<u32> = 92..=108;
+const REFINE_STEPS: i32 = 4;
+const REFINE_STEP: f64 = 0.002;
+const ENERGY_FLOOR: f64 = 1e-9;
+const MAX_STRETCH: f64 = 1.1;
+
+pub struct Located {
+    pub pos: f64,
+    pub rate: f64,
+    pub score: f64,
+    pub margin: f64,
+}
+
+struct Candidate {
+    rate: f64,
+    scores: Vec<f64>,
+    best: usize,
+}
+
+struct ReferenceSpectra {
+    size: usize,
+    bands: Vec<Vec<Complex<f32>>>,
+    energy_prefix: Vec<f64>,
+    forward: Arc<dyn Fft<f32>>,
+    inverse: Arc<dyn Fft<f32>>,
+}
+
+thread_local! {
+    static PLANNER: RefCell<FftPlanner<f32>> = RefCell::new(FftPlanner::new());
+}
+
+fn plans(size: usize) -> (Arc<dyn Fft<f32>>, Arc<dyn Fft<f32>>) {
+    PLANNER.with(|planner| {
+        let mut planner = planner.borrow_mut();
+        (
+            planner.plan_fft_forward(size),
+            planner.plan_fft_inverse(size),
+        )
+    })
+}
+
+fn frame_energy_prefix(features: &Features) -> Vec<f64> {
+    std::iter::once(0.0)
+        .chain(features.data.chunks(BANDS).scan(0.0, |acc, row| {
+            *acc += row
+                .iter()
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum::<f64>();
+            Some(*acc)
+        }))
+        .collect()
+}
+
+fn band_spectrum(
+    features: &Features,
+    band: usize,
+    size: usize,
+    fft: &Arc<dyn Fft<f32>>,
+) -> Vec<Complex<f32>> {
+    let mut buf = vec![Complex::new(0.0, 0.0); size];
+    for (slot, row) in buf.iter_mut().zip(features.data.chunks(BANDS)) {
+        slot.re = row[band];
+    }
+    fft.process(&mut buf);
+    buf
+}
+
+impl ReferenceSpectra {
+    fn new(reference: &Features, max_query_frames: usize) -> Self {
+        let size = (reference.frames + max_query_frames).next_power_of_two();
+        let (forward, inverse) = plans(size);
+        let bands = (0..BANDS)
+            .map(|band| band_spectrum(reference, band, size, &forward))
+            .collect();
+        Self {
+            size,
+            bands,
+            energy_prefix: frame_energy_prefix(reference),
+            forward,
+            inverse,
+        }
+    }
+
+    fn correlation_sums(&self, query: &Features) -> Vec<Complex<f32>> {
+        let mut acc = vec![Complex::new(0.0, 0.0); self.size];
+        for (band, reference) in self.bands.iter().enumerate() {
+            let spectrum = band_spectrum(query, band, self.size, &self.forward);
+            for ((slot, r), q) in acc.iter_mut().zip(reference).zip(&spectrum) {
+                *slot += r * q.conj();
+            }
+        }
+        self.inverse.process(&mut acc);
+        acc
+    }
+
+    fn scores(&self, reference_frames: usize, query: &Features) -> Vec<f64> {
+        let offsets = reference_frames + 1 - query.frames;
+        let query_energy = *frame_energy_prefix(query).last().unwrap_or(&0.0);
+        let correlation = self.correlation_sums(query);
+        let norm = self.size as f64;
+        (0..offsets)
+            .map(|k| {
+                let window = self.energy_prefix[k + query.frames] - self.energy_prefix[k];
+                let den = (window * query_energy).sqrt() + ENERGY_FLOOR;
+                f64::from(correlation[k].re) / norm / den
+            })
+            .collect()
+    }
+}
+
+pub fn stretch(query: &Features, rate: f64) -> Features {
+    let frames = (query.frames as f64 * rate).round() as usize;
+    let last = query.frames.saturating_sub(1);
+    let step = if frames > 1 {
+        last as f64 / (frames - 1) as f64
+    } else {
+        0.0
+    };
+    let data = (0..frames)
+        .flat_map(|i| {
+            let src = i as f64 * step;
+            let lo = (src.floor() as usize).min(last);
+            let hi = (lo + 1).min(last);
+            let frac = (src - lo as f64) as f32;
+            (0..BANDS).map(move |band| (lo, hi, frac, band))
+        })
+        .map(|(lo, hi, frac, band)| {
+            query.data[lo * BANDS + band] * (1.0 - frac) + query.data[hi * BANDS + band] * frac
+        })
+        .collect();
+    Features { frames, data }
+}
+
+fn argmax_first(scores: &[f64]) -> usize {
+    scores
+        .iter()
+        .enumerate()
+        .fold(0, |best, (i, &s)| if s > scores[best] { i } else { best })
+}
+
+fn candidate(
+    spectra: &ReferenceSpectra,
+    reference: &Features,
+    query: &Features,
+    rate: f64,
+) -> Option<Candidate> {
+    let stretched = stretch(query, rate);
+    if stretched.frames == 0 || stretched.frames > reference.frames {
+        return None;
+    }
+    let scores = spectra.scores(reference.frames, &stretched);
+    let best = argmax_first(&scores);
+    Some(Candidate { rate, scores, best })
+}
+
+fn better(current: Option<Candidate>, next: Option<Candidate>) -> Option<Candidate> {
+    match (current, next) {
+        (Some(a), Some(b)) if b.scores[b.best] > a.scores[a.best] => Some(b),
+        (None, b) => b,
+        (a, _) => a,
+    }
+}
+
+fn best_of(
+    spectra: &ReferenceSpectra,
+    reference: &Features,
+    query: &Features,
+    rates: impl IntoIterator<Item = f64>,
+    seed: Option<Candidate>,
+) -> Option<Candidate> {
+    rates.into_iter().fold(seed, |best, rate| {
+        better(best, candidate(spectra, reference, query, rate))
+    })
+}
+
+fn runner_up(scores: &[f64], best: usize) -> f64 {
+    let exclusion = (RUNNER_UP_EXCLUSION_SECS * f64::from(SR) / HOP as f64) as usize;
+    let lo = best.saturating_sub(exclusion);
+    let hi = (best + exclusion).min(scores.len());
+    scores[..lo]
+        .iter()
+        .chain(&scores[hi..])
+        .copied()
+        .fold(None, |top: Option<f64>, s| {
+            Some(top.map_or(s, |t| t.max(s)))
+        })
+        .unwrap_or(0.0)
+}
+
+fn coarse_rates() -> impl Iterator<Item = f64> {
+    COARSE_RATES_PERCENT.map(|percent| f64::from(percent) / 100.0)
+}
+
+fn fine_rates(center: f64) -> impl Iterator<Item = f64> {
+    (-REFINE_STEPS..=REFINE_STEPS)
+        .filter(|&i| i != 0)
+        .map(move |i| center + f64::from(i) * REFINE_STEP)
+}
+
+pub fn locate(reference: &Features, query: &Features) -> Option<Located> {
+    if query.frames == 0 || reference.frames < query.frames {
+        return None;
+    }
+    let max_query_frames = (query.frames as f64 * MAX_STRETCH).ceil() as usize;
+    let spectra = ReferenceSpectra::new(reference, max_query_frames);
+    let coarse = best_of(&spectra, reference, query, coarse_rates(), None)?;
+    let center = coarse.rate;
+    let best = best_of(&spectra, reference, query, fine_rates(center), Some(coarse))?;
+    let score = best.scores[best.best];
+    Some(Located {
+        pos: frames_to_secs(best.best),
+        rate: best.rate,
+        score,
+        margin: score - runner_up(&best.scores, best.best),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sync::features::{features, BANDS, HOP, SR};
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next_unit(&mut self) -> f32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((self.0 >> 33) as f32) / (1u64 << 31) as f32
+        }
+    }
+
+    fn click_train(seconds: f32) -> Vec<f32> {
+        let mut rng = Lcg(0x5eed);
+        let mut x = vec![0.0; (seconds * SR as f32) as usize];
+        let mut at = 0usize;
+        while at + 300 < x.len() {
+            let level = 0.4 + 0.6 * rng.next_unit();
+            for (i, slot) in x[at..at + 300].iter_mut().enumerate() {
+                *slot = (rng.next_unit() * 2.0 - 1.0) * level * (-(i as f32) / 60.0).exp();
+            }
+            at += ((0.15 + 0.5 * rng.next_unit()) * SR as f32) as usize;
+        }
+        x
+    }
+
+    fn resample_samples(x: &[f32], rate: f64) -> Vec<f32> {
+        let out_len = (x.len() as f64 / rate) as usize;
+        (0..out_len)
+            .map(|i| {
+                let src = i as f64 * rate;
+                let lo = src.floor() as usize;
+                let hi = (lo + 1).min(x.len() - 1);
+                let f = (src - lo as f64) as f32;
+                x[lo] * (1.0 - f) + x[hi] * f
+            })
+            .collect()
+    }
+
+    fn slice_secs(x: &[f32], start_frame: usize, secs: f64) -> &[f32] {
+        let start = start_frame * HOP;
+        &x[start..start + (secs * f64::from(SR)) as usize]
+    }
+
+    const START_FRAME: usize = 2_300; // 22.95 s
+
+    fn start_secs() -> f64 {
+        (START_FRAME * HOP) as f64 / f64::from(SR)
+    }
+
+    #[test]
+    fn locates_unstretched_query() {
+        let signal = click_train(60.0);
+        let reference = features(&signal);
+        let query = features(slice_secs(&signal, START_FRAME, 6.0));
+        let found = locate(&reference, &query).expect("located");
+        assert!((found.pos - start_secs()).abs() < 0.02, "pos {}", found.pos);
+        assert!((found.rate - 1.0).abs() < 0.004, "rate {}", found.rate);
+        assert!(found.score > 0.5, "score {}", found.score);
+        assert!(found.margin > 0.0, "margin {}", found.margin);
+    }
+
+    #[test]
+    fn locates_query_played_6_percent_faster() {
+        let signal = click_train(60.0);
+        let reference = features(&signal);
+        let source = slice_secs(&signal, START_FRAME, 6.0 * 1.06);
+        let query = features(&resample_samples(source, 1.06));
+        let found = locate(&reference, &query).expect("located");
+        assert!((found.rate - 1.06).abs() < 0.004, "rate {}", found.rate);
+        assert!((found.pos - start_secs()).abs() < 0.03, "pos {}", found.pos);
+    }
+
+    #[test]
+    fn silent_query_scores_zero_not_nan() {
+        let reference = features(&click_train(30.0));
+        let query = features(&vec![0.0; 6 * SR as usize]);
+        let found = locate(&reference, &query).expect("located");
+        assert_eq!(found.score, 0.0);
+        assert!(found.pos.is_finite() && found.rate.is_finite() && found.margin.is_finite());
+    }
+
+    #[test]
+    fn reference_shorter_than_query_is_none() {
+        let reference = features(&click_train(4.0));
+        let query = features(&click_train(6.0));
+        assert!(locate(&reference, &query).is_none());
+    }
+
+    #[test]
+    fn stretch_rounds_length_and_interpolates_linearly() {
+        let query = Features {
+            frames: 4,
+            data: (0..4 * BANDS).map(|i| (i / BANDS) as f32).collect(),
+        };
+        let longer = stretch(&query, 1.5);
+        assert_eq!(longer.frames, 6);
+        assert_eq!(longer.data.len(), 6 * BANDS);
+        assert!((longer.data[0] - 0.0).abs() < 1e-6);
+        assert!((longer.data[5 * BANDS] - 3.0).abs() < 1e-6);
+        assert!((longer.data[BANDS] - 0.6).abs() < 1e-5);
+        assert_eq!(stretch(&query, 1.0).data, query.data);
+    }
+}
