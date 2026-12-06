@@ -47,7 +47,7 @@ pub fn validate_video_id(video_id: &str) -> Result<()> {
 }
 
 fn cache_path(dir: &Path, video_id: &str) -> PathBuf {
-    dir.join(format!("{video_id}.f32"))
+    dir.join(format!("{video_id}.v1.f32"))
 }
 
 pub fn write_cache(dir: &Path, video_id: &str, features: &Features) -> Result<()> {
@@ -55,7 +55,7 @@ pub fn write_cache(dir: &Path, video_id: &str, features: &Features) -> Result<()
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let bytes: Vec<u8> = features.data.iter().flat_map(|v| v.to_le_bytes()).collect();
     let path = cache_path(dir, video_id);
-    let tmp = dir.join(format!("{video_id}.f32.{}.tmp", std::process::id()));
+    let tmp = dir.join(format!("{video_id}.v1.f32.{}.tmp", std::process::id()));
     std::fs::write(&tmp, bytes).with_context(|| format!("write {}", tmp.display()))?;
     let renamed = std::fs::rename(&tmp, &path);
     if renamed.is_err() {
@@ -163,7 +163,7 @@ fn download_audio(video_id: &str, dir: &Path) -> Result<PathBuf> {
                 "after_move:filepath",
                 "-x",
                 "-f",
-                "bestaudio",
+                "bestaudio/best",
                 "-o",
             ])
             .arg(&template)
@@ -207,13 +207,41 @@ fn fetch_features(video_id: &str) -> Result<Features> {
 }
 
 pub fn load_or_fetch(video_id: &str) -> Result<Features> {
+    load_or_fetch_in(&cache_dir(), video_id, fetch_features)
+}
+
+fn one_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+fn cached_or_none(dir: &Path, video_id: &str) -> Option<Features> {
+    read_cache(dir, video_id).unwrap_or_else(|e| {
+        output::print_error(&one_line(&format!(
+            "sync: ignoring the cache for {video_id}: {e:#}"
+        )));
+        None
+    })
+}
+
+fn load_or_fetch_in(
+    dir: &Path,
+    video_id: &str,
+    fetch: impl FnOnce(&str) -> Result<Features>,
+) -> Result<Features> {
     validate_video_id(video_id)?;
-    let dir = cache_dir();
-    if let Some(cached) = read_cache(&dir, video_id)? {
+    if let Some(cached) = cached_or_none(dir, video_id) {
         return Ok(cached);
     }
-    let fetched = fetch_features(video_id)?;
-    write_cache(&dir, video_id, &fetched)?;
+    let fetched = fetch(video_id)?;
+    if let Err(e) = write_cache(dir, video_id, &fetched) {
+        output::print_error(&one_line(&format!(
+            "sync: could not cache audio for {video_id}: {e:#}"
+        )));
+    }
     Ok(fetched)
 }
 
@@ -276,9 +304,9 @@ impl RefStore {
             let next = match outcome {
                 Ok(features) => RefState::Ready(Arc::new(features)),
                 Err(e) => {
-                    output::print_error(&format!(
+                    output::print_error(&one_line(&format!(
                         "sync: could not load audio for {video_id}: {e:#}"
-                    ));
+                    )));
                     RefState::Failed { at: clock() }
                 }
             };
@@ -353,6 +381,40 @@ mod tests {
     }
 
     #[test]
+    fn an_unwritable_cache_still_returns_the_fetched_features() {
+        let dir = unique_dir("unwritable");
+        let file = dir.join("not-a-dir");
+        std::fs::write(&file, b"x").unwrap();
+        let cache = file.join("refs");
+        let result = load_or_fetch_in(&cache, ID, |_| Ok(sample_features()));
+        assert_eq!(result.unwrap().data, sample_features().data);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_cached_reference_skips_the_fetch() {
+        let dir = unique_dir("hit");
+        write_cache(&dir, ID, &sample_features()).unwrap();
+        let result = load_or_fetch_in(&dir, ID, |_| bail!("must not fetch"));
+        assert_eq!(result.unwrap().frames, 3);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cache_file_name_is_versioned() {
+        assert_eq!(
+            cache_path(Path::new("/c"), ID),
+            Path::new("/c").join(format!("{ID}.v1.f32"))
+        );
+    }
+
+    #[test]
+    fn one_line_joins_an_error_chain() {
+        assert_eq!(one_line("a\nb\n\nc\n"), "a | b | c");
+        assert_eq!(one_line("single"), "single");
+    }
+
+    #[test]
     fn printed_path_must_stay_inside_the_dir() {
         let dir = Path::new("/tmp/ziti-ref-abc");
         let ok = printed_path_inside(b"/tmp/ziti-ref-abc/x.webm\n", dir).unwrap();
@@ -386,7 +448,11 @@ mod tests {
         let back = read_cache(&dir, ID).unwrap().unwrap();
         assert_eq!(back.frames, 3);
         assert_eq!(back.data, sample_features().data);
-        assert!(!dir.join(format!("{ID}.f32.tmp")).exists());
+        assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".tmp")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -400,7 +466,7 @@ mod tests {
     #[test]
     fn truncated_cache_is_a_miss() {
         let dir = unique_dir("trunc");
-        std::fs::write(dir.join(format!("{ID}.f32")), [0u8; 7]).unwrap();
+        std::fs::write(cache_path(&dir, ID), [0u8; 7]).unwrap();
         assert!(read_cache(&dir, ID).unwrap().is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }

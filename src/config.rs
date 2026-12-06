@@ -20,6 +20,7 @@ pub struct Config {
     pub sync_enabled: bool,
     pub sync_device: Option<String>,
     pub deck_port: u16,
+    pub deck_host: String,
     pub sync_window: f64,
     pub sync_interval: f64,
 }
@@ -50,6 +51,7 @@ impl From<&Settings> for Config {
             sync_enabled: s.sync_enabled,
             sync_device: s.sync_device.clone(),
             deck_port: s.deck_port,
+            deck_host: s.deck_host.clone(),
             sync_window: s.sync_window,
             sync_interval: s.sync_interval,
         }
@@ -76,6 +78,7 @@ impl Config {
             sync_enabled: self.sync_enabled,
             sync_device: self.sync_device,
             deck_port: self.deck_port,
+            deck_host: self.deck_host,
             sync_window: self.sync_window,
             sync_interval: self.sync_interval,
         }
@@ -177,6 +180,7 @@ mod tests {
             sync_enabled: true,
             sync_device: Some("Loopback".to_string()),
             deck_port: 9200,
+            deck_host: "0.0.0.0".to_string(),
             sync_window: 8.0,
             sync_interval: 1.5,
         };
@@ -196,5 +200,6 @@ mod tests {
         assert!(s.osc_offset_enabled);
         assert!(!s.sync_enabled);
         assert_eq!(s.deck_port, 9101);
+        assert_eq!(s.deck_host, "127.0.0.1");
     }
 }

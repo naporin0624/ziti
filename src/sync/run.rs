@@ -14,6 +14,7 @@ use std::time::Duration;
 pub struct SyncSettings {
     pub device: Option<String>,
     pub deck_port: u16,
+    pub deck_host: String,
     pub window: f64,
     pub interval: f64,
     pub osc_host: String,
@@ -63,7 +64,7 @@ impl StaleWatch {
 fn report_stale_change(change: StaleChange) {
     match change {
         StaleChange::Entered => output::print_error("sync: no audio from the input; paused"),
-        StaleChange::Resumed => eprintln!("sync: audio resumed"),
+        StaleChange::Resumed => output::print_notice("sync: audio resumed"),
         StaleChange::Unchanged => {}
     }
 }
@@ -217,7 +218,12 @@ pub fn run_sync_while(cfg: &SyncSettings, mut keep_running: impl FnMut() -> bool
     cfg.validate()?;
     let decks = Arc::new(Decks::new());
     let refs = Arc::new(RefStore::new());
-    spawn_deck_listener(cfg.deck_port, Arc::clone(&decks), Arc::clone(&refs))?;
+    spawn_deck_listener(
+        &cfg.deck_host,
+        cfg.deck_port,
+        Arc::clone(&decks),
+        Arc::clone(&refs),
+    )?;
     let (_stream, ring) = open_input(cfg.device.as_deref())?;
     let mut trackers = DeckTrackers::new();
     let mut stale_watch = StaleWatch::default();
@@ -357,6 +363,7 @@ mod tests {
         SyncSettings {
             device: None,
             deck_port: 9101,
+            deck_host: "127.0.0.1".to_string(),
             window,
             interval,
             osc_host: "127.0.0.1".into(),

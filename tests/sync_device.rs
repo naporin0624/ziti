@@ -94,6 +94,7 @@ fn sync_follows_a_program_played_into_a_loopback_device() {
     let cfg = SyncSettings {
         device: Some(program.device.clone()),
         deck_port: free_udp_port(),
+        deck_host: "127.0.0.1".to_string(),
         window: 6.0,
         interval: 2.0,
         osc_host: "127.0.0.1".into(),

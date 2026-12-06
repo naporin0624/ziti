@@ -130,6 +130,14 @@ pub fn print_error(message: &str) {
     eprintln!("{}", red(&error_line(message)));
 }
 
+pub fn notice_line(message: &str) -> String {
+    format!("\u{2713} {message}")
+}
+
+pub fn print_notice(message: &str) {
+    eprintln!("{}", green(&notice_line(message)));
+}
+
 pub fn print_recognized(song: &Song) {
     let hms = Local::now().format("%H:%M:%S").to_string();
     let block = recognized_lines(&hms, song);
@@ -238,6 +246,11 @@ mod tests {
         assert!(out.contains("(dry-run)"));
         assert!(!out.contains("\u{2713}"));
         assert!(out.ends_with("/cannelloni/sync P2 56.89s \u{00d7}1.061 score 0.43"));
+    }
+
+    #[test]
+    fn notice_line_has_check_marker() {
+        assert_eq!(notice_line("ok"), "\u{2713} ok");
     }
 
     #[test]

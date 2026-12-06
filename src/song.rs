@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Song {
     pub artist: String,
@@ -12,37 +14,29 @@ pub struct Device {
     pub name: String,
 }
 
-/// Passes a song once it has been observed twice in a row, then stays quiet
-/// until a different key intervenes. Keyed on the rendered string so that two
-/// distinct tracks collapsing to the same text under `--format` count as one.
-pub struct Confirmer {
-    last: Option<String>,
-    confirmed: bool,
+pub const RESEND_AFTER: Duration = Duration::from_secs(60);
+
+/// Sends every newly recognized song at once, but never the same rendered text
+/// twice within `RESEND_AFTER`, so a false match in between (A, X, A) does not
+/// re-send A. Keyed on the rendered string, as that is what reaches the receiver.
+#[derive(Default)]
+pub struct RecentSender {
+    sent: Vec<(String, Instant)>,
 }
 
-impl Confirmer {
+impl RecentSender {
     pub fn new() -> Self {
-        Confirmer {
-            last: None,
-            confirmed: false,
-        }
+        Self::default()
     }
 
-    pub fn is_confirmed(&mut self, key: &str) -> bool {
-        if self.last.as_deref() != Some(key) {
-            self.last = Some(key.to_string());
-            self.confirmed = false;
+    pub fn should_send(&mut self, key: &str, now: Instant) -> bool {
+        self.sent
+            .retain(|(_, at)| now.saturating_duration_since(*at) < RESEND_AFTER);
+        if self.sent.iter().any(|(sent, _)| sent == key) {
             return false;
         }
-        let first_confirmation = !self.confirmed;
-        self.confirmed = true;
-        first_confirmation
-    }
-}
-
-impl Default for Confirmer {
-    fn default() -> Self {
-        Self::new()
+        self.sent.push((key.to_string(), now));
+        true
     }
 }
 
@@ -50,26 +44,42 @@ impl Default for Confirmer {
 mod tests {
     use super::*;
 
-    fn run(keys: &[&str]) -> Vec<bool> {
-        let mut c = Confirmer::new();
-        keys.iter().map(|k| c.is_confirmed(k)).collect()
+    fn run(keys: &[(&str, u64)]) -> Vec<bool> {
+        let base = Instant::now();
+        let mut sender = RecentSender::new();
+        keys.iter()
+            .map(|(k, secs)| sender.should_send(k, base + Duration::from_secs(*secs)))
+            .collect()
     }
 
     #[test]
-    fn confirms_on_the_second_consecutive_observation_only_once() {
+    fn the_first_recognition_is_sent_immediately() {
+        assert_eq!(run(&[("A", 0)]), vec![true]);
+    }
+
+    #[test]
+    fn a_song_returning_within_a_minute_is_not_resent() {
         assert_eq!(
-            run(&["A", "A", "A", "B", "A", "A"]),
-            vec![false, true, false, false, false, true]
+            run(&[("A", 0), ("X", 10), ("A", 20)]),
+            vec![true, true, false]
         );
     }
 
     #[test]
-    fn a_single_observation_is_never_confirmed() {
-        assert_eq!(run(&["A", "B", "C"]), vec![false, false, false]);
+    fn a_song_is_sent_again_after_a_minute() {
+        assert_eq!(run(&[("A", 0), ("A", 61)]), vec![true, true]);
     }
 
     #[test]
-    fn a_confirmed_song_stays_quiet_while_it_continues() {
-        assert_eq!(run(&["A", "A", "A", "A"]), vec![false, true, false, false]);
+    fn different_songs_are_each_sent() {
+        assert_eq!(run(&[("A", 0), ("B", 10)]), vec![true, true]);
+    }
+
+    #[test]
+    fn a_suppressed_sighting_does_not_extend_the_window() {
+        assert_eq!(
+            run(&[("A", 0), ("X", 10), ("A", 50), ("A", 61)]),
+            vec![true, true, false, true]
+        );
     }
 }

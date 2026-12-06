@@ -23,6 +23,7 @@ pub struct Settings {
     pub sync_enabled: bool,
     pub sync_device: Option<String>,
     pub deck_port: u16,
+    pub deck_host: String,
     pub sync_window: f64,
     pub sync_interval: f64,
 }
@@ -43,6 +44,7 @@ impl Default for Settings {
             sync_enabled: false,
             sync_device: None,
             deck_port: 9101,
+            deck_host: "127.0.0.1".to_string(),
             sync_window: 6.0,
             sync_interval: 2.0,
         }
@@ -65,6 +67,7 @@ impl From<&Cli> for Settings {
             sync_enabled: cli.sync,
             sync_device: cli.sync_device.clone(),
             deck_port: cli.deck_listen_port,
+            deck_host: cli.deck_listen_host.clone(),
             sync_window: cli.sync_window,
             sync_interval: cli.sync_interval,
         }
@@ -76,6 +79,7 @@ impl Settings {
         let sync = SyncSettings {
             device: self.sync_device.clone(),
             deck_port: self.deck_port,
+            deck_host: self.deck_host.clone(),
             window: self.sync_window,
             interval: self.sync_interval,
             osc_host: self.osc_host.clone(),
@@ -117,6 +121,7 @@ mod tests {
         let s = Settings::default();
         assert!(!s.sync_enabled);
         assert_eq!(s.deck_port, 9101);
+        assert_eq!(s.deck_host, "127.0.0.1");
         assert_eq!((s.sync_window, s.sync_interval), (6.0, 2.0));
         let cli = Cli::parse_from([
             "ziti",
@@ -124,6 +129,8 @@ mod tests {
             "--watch",
             "--sync-device",
             "Loop",
+            "--deck-listen-host",
+            "0.0.0.0",
             "--osc-port",
             "9000",
             "--dry-run",
@@ -133,6 +140,7 @@ mod tests {
         let sync = s.sync_settings().unwrap();
         assert_eq!(sync.device.as_deref(), Some("Loop"));
         assert_eq!((sync.deck_port, sync.osc_port), (9101, 9000));
+        assert_eq!(sync.deck_host, "0.0.0.0");
         assert!(sync.dry_run);
     }
 

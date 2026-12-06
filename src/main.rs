@@ -1,11 +1,11 @@
 use anyhow::Result;
 use clap::Parser;
 use std::io::IsTerminal;
+use std::time::Instant;
 use ziti::cli::Cli;
 use ziti::settings::{Mode, Settings};
-use ziti::song::{Confirmer, Song};
-use ziti::sync::run::run_sync;
-use ziti::sync::run::SyncSettings;
+use ziti::song::{RecentSender, Song};
+use ziti::sync::run::{run_sync, SyncSettings};
 use ziti::{config, format, interactive, osc, output, songrec};
 
 fn handle_song(settings: &Settings, song: &Song) -> Result<()> {
@@ -46,10 +46,10 @@ fn handle_song(settings: &Settings, song: &Song) -> Result<()> {
 }
 
 fn watch(settings: &Settings) -> Result<()> {
-    let mut confirmer = Confirmer::new();
+    let mut sender = RecentSender::new();
     let mut on_song = |song: Song| -> Result<()> {
         let key = format::render(&settings.format, &song);
-        if confirmer.is_confirmed(&key) {
+        if sender.should_send(&key, Instant::now()) {
             if let Err(err) = handle_song(settings, &song) {
                 output::print_error(&format!("{err:#}"));
             }

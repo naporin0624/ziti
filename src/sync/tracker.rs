@@ -121,10 +121,14 @@ mod tests {
     use super::*;
 
     fn obs(pos: f64, score: f64, margin: f64, query_start: f64) -> Observation {
+        obs_at_rate(pos, 1.0, score, margin, query_start)
+    }
+
+    fn obs_at_rate(pos: f64, rate: f64, score: f64, margin: f64, query_start: f64) -> Observation {
         Observation {
             located: Some(Located {
                 pos,
-                rate: 1.0,
+                rate,
                 score,
                 margin,
             }),
@@ -230,5 +234,52 @@ mod tests {
         assert_eq!(t.observe(obs(8.91, 0.39, 0.1, 0.0)), Verdict::Reject);
         assert!(accepted(t.observe(obs(14.92, 0.39, 0.1, 6.0))));
         assert!(accepted(t.observe(obs(20.91, 0.39, 0.1, 12.0))));
+    }
+
+    #[test]
+    fn silence_while_locked_keeps_the_lock() {
+        let mut t = locked_tracker();
+        assert_eq!(t.observe(obs(0.0, 0.0, 0.0, 4.0)), Verdict::Reject);
+        assert!(accepted(t.observe(obs(16.0, 0.3, 0.0, 6.0))));
+    }
+
+    #[test]
+    fn a_missing_location_while_locked_keeps_the_lock() {
+        let mut t = locked_tracker();
+        let none = Observation {
+            located: None,
+            query_start: 4.0,
+        };
+        assert_eq!(t.observe(none), Verdict::Reject);
+        assert!(accepted(t.observe(obs(16.0, 0.3, 0.0, 6.0))));
+    }
+
+    #[test]
+    fn agreement_tolerance_is_three_tenths_of_a_second() {
+        let mut inside = Tracker::new();
+        inside.observe(good(10.0, 0.0));
+        assert!(accepted(inside.observe(good(12.29, 2.0))));
+        assert!(accepted(inside.observe(good(14.0, 4.0))));
+
+        let mut outside = Tracker::new();
+        outside.observe(good(10.0, 0.0));
+        assert_eq!(outside.observe(good(12.31, 2.0)), Verdict::Reject);
+        let mut early = Tracker::new();
+        early.observe(good(10.0, 0.0));
+        assert_eq!(early.observe(good(11.69, 2.0)), Verdict::Reject);
+    }
+
+    #[test]
+    fn agreement_uses_the_later_observations_rate() {
+        let mut t = Tracker::new();
+        t.observe(obs_at_rate(10.0, 1.0, 0.5, 0.2, 0.0));
+        assert!(accepted(t.observe(obs_at_rate(20.6, 1.06, 0.5, 0.2, 10.0))));
+
+        let mut wrong = Tracker::new();
+        wrong.observe(obs_at_rate(10.0, 1.06, 0.5, 0.2, 0.0));
+        assert_eq!(
+            wrong.observe(obs_at_rate(20.6, 1.0, 0.5, 0.2, 10.0)),
+            Verdict::Reject
+        );
     }
 }

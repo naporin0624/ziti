@@ -59,6 +59,10 @@ pub struct Cli {
     #[arg(long = "deck-listen-port", default_value_t = 9101)]
     pub deck_listen_port: u16,
 
+    /// Address to receive deck announcements on (0.0.0.0 accepts them from other machines)
+    #[arg(long = "deck-listen-host", default_value = "127.0.0.1")]
+    pub deck_listen_host: String,
+
     /// Seconds of recent audio matched on each --sync tick
     #[arg(long = "sync-window", default_value_t = 6.0)]
     pub sync_window: f64,
@@ -113,6 +117,7 @@ mod tests {
         assert!(!cli.sync);
         assert!(cli.sync_device.is_none());
         assert_eq!(cli.deck_listen_port, 9101);
+        assert_eq!(cli.deck_listen_host, "127.0.0.1");
         assert_eq!(cli.sync_window, 6.0);
         assert_eq!(cli.sync_interval, 2.0);
     }
@@ -127,6 +132,8 @@ mod tests {
             "Loop",
             "--deck-listen-port",
             "9200",
+            "--deck-listen-host",
+            "0.0.0.0",
             "--sync-window",
             "8",
             "--sync-interval",
@@ -135,6 +142,7 @@ mod tests {
         assert!(cli.sync && cli.watch);
         assert_eq!(cli.sync_device.as_deref(), Some("Loop"));
         assert_eq!(cli.deck_listen_port, 9200);
+        assert_eq!(cli.deck_listen_host, "0.0.0.0");
         assert_eq!(cli.sync_window, 8.0);
         assert_eq!(cli.sync_interval, 1.5);
     }

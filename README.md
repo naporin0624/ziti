@@ -220,7 +220,7 @@ ziti --list
 # (exits non-zero if nothing is recognized)
 ziti
 
-# Watch: send once a song is recognized twice in a row; no resend until another song intervenes.
+# Watch: send each newly recognized song; the same song is not resent within 60 s.
 # Stop with Ctrl-C.
 ziti --watch -d "<device name / UID>"
 
@@ -243,7 +243,7 @@ reinstall, so checking `--list` each time is more robust than hardcoding one.
 |------|---------|-------------|
 | `-l, --list` | — | List audio devices and exit |
 | `-d, --device <NAME>` | system default | Audio device to use (passed to songrec `-d`) |
-| `--watch` | off | Keep listening; send once a song is recognized twice in a row |
+| `--watch` | off | Keep listening; send each newly recognized song (the same song at most once per 60 s) |
 | `-i, --interval <SEC>` | 10 | Seconds between Shazam requests (songrec `-i`) |
 | `--format <TMPL>` | `{artist} - {title}` | Template for the sent string (`{artist}`, `{title}`, `{offset}` are substituted) |
 | `--osc-host <HOST>` | 127.0.0.1 | OSC destination host |
@@ -255,6 +255,7 @@ reinstall, so checking `--list` each time is more robust than hardcoding one.
 | `--sync` | off | Follow the deck playback position by matching the recorded audio (see below); combinable with `--watch` |
 | `--sync-device <NAME>` | system default input | Input device for `--sync` (a cpal device name) |
 | `--deck-listen-port <PORT>` | 9101 | UDP port on which Cannelloni announces the deck videos |
+| `--deck-listen-host <ADDR>` | 127.0.0.1 | Address to receive the deck announcements on (`0.0.0.0` to receive them from another machine) |
 | `--sync-window <SEC>` | 6 | Seconds of recent audio matched on each tick (0 < value ≤ 30) |
 | `--sync-interval <SEC>` | 2 | Seconds between ticks (> 0) |
 
@@ -265,10 +266,20 @@ reinstall, so checking `--list` each time is more robust than hardcoding one.
 video every `--sync-interval` seconds, and sends where in the video each deck
 is playing and how fast. It can run together with `--watch` (the song search
 then runs on its own thread; if either side fails, the error is printed and
-`ziti` exits non-zero).
+`ziti` exits non-zero). `--sync` without `--watch` runs only the sync: no song
+search is sent.
 
 Requirements: `yt-dlp` and `ffmpeg` on `PATH`. Building on Linux also needs
-`libasound2-dev` (the Docker image already has it).
+`libasound2-dev`.
+
+`--sync` is not supported in the Docker image yet: the image has neither
+`yt-dlp` nor `ffmpeg`, and the compose setup neither routes a recording input
+for `--sync` nor publishes the deck port. Run it natively.
+
+By default the deck announcements are received only from the same machine
+(`--deck-listen-host 127.0.0.1`). To receive them from Cannelloni on another
+machine, pass `--deck-listen-host 0.0.0.0`; note that any host on the LAN can
+then make `ziti` download a YouTube video's audio by sending it a video ID.
 
 | Direction | Address | Arguments |
 |-----------|---------|-----------|
@@ -285,8 +296,9 @@ The audio fetched with yt-dlp is used only for matching; only the extracted
 features are cached (under the directory `ziti` uses for its cache, the
 platform's cache directory).
 
-`--watch` now sends a search only after the same song has been recognized twice
-in a row, and then stays quiet until a different song intervenes.
+`--watch` sends a search as soon as a new song is recognized, but never resends
+the same song within 60 s, so a brief false match in between (A, X, A) does
+not send A again.
 
 ## Output
 
@@ -326,12 +338,12 @@ in `--format` are unaffected.
   `--osc-offset-address` described above.
 - In `--watch` mode a send failure is logged as a warning and watching
   continues; one-shot mode exits non-zero on failure.
-- Confirmation (twice in a row) compares the **formatted string**, so changing
+- The 60 s resend guard compares the **formatted string**, so changing
   `--format` also changes what counts as the same song.
 - `{offset}` in `--format` becomes the in-track position in seconds with one
   decimal (e.g. `88.6`), or an empty string when Shazam reports none. Because
-  confirmation keys on the rendered string, a format containing `{offset}`
-  rarely repeats and so is rarely sent.
+  the resend guard keys on the rendered string, a format containing `{offset}`
+  almost never repeats, so the guard does not hold back a song that returns.
 - songrec's own stderr logging is silenced; only `ziti`'s output is printed.
 
 ## Development

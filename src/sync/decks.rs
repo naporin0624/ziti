@@ -1,7 +1,7 @@
 use crate::osc::decode_deck_message;
 use crate::output;
 use crate::sync::reference::RefStore;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::net::UdpSocket;
@@ -54,11 +54,13 @@ impl Decks {
 }
 
 pub fn spawn_deck_listener(
+    host: &str,
     port: u16,
     decks: Arc<Decks>,
     refs: Arc<RefStore>,
 ) -> Result<JoinHandle<()>> {
-    let socket = UdpSocket::bind(("127.0.0.1", port))?;
+    let socket = UdpSocket::bind((host, port))
+        .with_context(|| format!("listen for decks on {host}:{port}"))?;
     socket.set_read_timeout(Some(READ_TIMEOUT))?;
     Ok(std::thread::spawn(move || listen(&socket, &decks, &refs)))
 }
@@ -151,6 +153,15 @@ mod tests {
             .port()
     }
 
+    fn spawn_on_a_free_port(decks: &Arc<Decks>, refs: &Arc<RefStore>) -> u16 {
+        (0..20)
+            .map(|_| free_port())
+            .find(|&port| {
+                spawn_deck_listener("127.0.0.1", port, Arc::clone(decks), Arc::clone(refs)).is_ok()
+            })
+            .expect("no free UDP port")
+    }
+
     fn wait_until(cond: impl Fn() -> bool) -> bool {
         for _ in 0..100 {
             if cond() {
@@ -173,8 +184,7 @@ mod tests {
             })
         })));
         let decks = Arc::new(Decks::new());
-        let port = free_port();
-        spawn_deck_listener(port, Arc::clone(&decks), Arc::clone(&refs)).unwrap();
+        let port = spawn_on_a_free_port(&decks, &refs);
 
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
         let buf = encode_deck_message("P1", ID).unwrap();
@@ -209,7 +219,23 @@ mod tests {
     fn spawn_fails_when_the_port_is_taken() {
         let taken = UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = taken.local_addr().unwrap().port();
-        let result = spawn_deck_listener(port, Arc::new(Decks::new()), Arc::new(RefStore::new()));
+        let result = spawn_deck_listener(
+            "127.0.0.1",
+            port,
+            Arc::new(Decks::new()),
+            Arc::new(RefStore::new()),
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn spawn_fails_for_an_unparsable_host() {
+        let result = spawn_deck_listener(
+            "not a host",
+            0,
+            Arc::new(Decks::new()),
+            Arc::new(RefStore::new()),
+        );
         assert!(result.is_err());
     }
 }
