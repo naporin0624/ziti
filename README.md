@@ -286,9 +286,10 @@ then make `ziti` download a YouTube video's audio by sending it a video ID.
 | Cannelloni → ziti (UDP 9101) | `/cannelloni/deck` | `string preset`, `string videoId` |
 | ziti → Cannelloni (default 127.0.0.1:9100) | `/cannelloni/sync` | `string preset`, `float pos` (seconds in the video), `float rate`, `float score` |
 
-A position is sent only after two consecutive matches agree, and then
-follows the prediction; a jump is accepted once two off-prediction matches
-agree with each other. Playback speeds from 0.25× to 4.0× are searched;
+A position is sent only after at least two consecutive matches agree (three
+to four for very slow or fast playback), and then follows the prediction; a
+jump is accepted once at least as many off-prediction matches agree with each
+other. Playback speeds from 0.25× to 4.0× are searched;
 matching is reliable up to about 3×, and 4× only sometimes locks. Very slow
 (below 0.5×) or fast (above 2×) playback needs more agreeing matches, so it
 takes a few more seconds to lock on. In our tests
