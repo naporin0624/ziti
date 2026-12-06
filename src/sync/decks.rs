@@ -1,0 +1,182 @@
+use crate::osc::decode_deck_message;
+use crate::sync::reference::RefStore;
+use anyhow::Result;
+use std::collections::BTreeMap;
+use std::net::UdpSocket;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+const PRESETS: [&str; 4] = ["P1", "P2", "P3", "P4"];
+const READ_TIMEOUT: Duration = Duration::from_millis(500);
+const MAX_DATAGRAM: usize = 2048;
+
+#[derive(Default)]
+pub struct Decks {
+    videos: Mutex<BTreeMap<String, String>>,
+}
+
+impl Decks {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn apply(&self, preset: &str, video_id: &str) -> bool {
+        if !PRESETS.contains(&preset) {
+            return false;
+        }
+        let mut videos = self.lock();
+        let current = videos.get(preset).map_or("", String::as_str);
+        if current == video_id {
+            return false;
+        }
+        if video_id.is_empty() {
+            videos.remove(preset);
+        } else {
+            videos.insert(preset.to_string(), video_id.to_string());
+        }
+        true
+    }
+
+    pub fn loaded(&self) -> Vec<(String, String)> {
+        self.lock()
+            .iter()
+            .map(|(preset, id)| (preset.clone(), id.clone()))
+            .collect()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, String>> {
+        self.videos.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+pub fn spawn_deck_listener(
+    port: u16,
+    decks: Arc<Decks>,
+    refs: Arc<RefStore>,
+) -> Result<JoinHandle<()>> {
+    let socket = UdpSocket::bind(("127.0.0.1", port))?;
+    socket.set_read_timeout(Some(READ_TIMEOUT))?;
+    Ok(std::thread::spawn(move || listen(&socket, &decks, &refs)))
+}
+
+fn listen(socket: &UdpSocket, decks: &Decks, refs: &RefStore) {
+    let mut buf = [0u8; MAX_DATAGRAM];
+    loop {
+        let Ok((len, _src)) = socket.recv_from(&mut buf) else {
+            continue;
+        };
+        handle_datagram(&buf[..len], decks, refs);
+    }
+}
+
+fn handle_datagram(buf: &[u8], decks: &Decks, refs: &RefStore) {
+    let Some((preset, video_id)) = decode_deck_message(buf) else {
+        return;
+    };
+    decks.apply(&preset, &video_id);
+    if !video_id.is_empty() {
+        refs.request(&video_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::osc::encode_deck_message;
+    use crate::sync::features::Features;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const ID: &str = "NDCTFWmI1Bw";
+
+    #[test]
+    fn apply_is_idempotent_and_reports_changes() {
+        let decks = Decks::new();
+        assert!(decks.apply("P1", ID));
+        assert!(!decks.apply("P1", ID));
+        assert!(decks.apply("P1", "aaaaaaaaaaa"));
+    }
+
+    #[test]
+    fn empty_video_id_unloads_the_deck() {
+        let decks = Decks::new();
+        decks.apply("P2", ID);
+        assert!(decks.apply("P2", ""));
+        assert!(decks.loaded().is_empty());
+        assert!(!decks.apply("P2", ""));
+    }
+
+    #[test]
+    fn unknown_preset_is_ignored() {
+        let decks = Decks::new();
+        assert!(!decks.apply("P5", ID));
+        assert!(!decks.apply("", ID));
+        assert!(decks.loaded().is_empty());
+    }
+
+    #[test]
+    fn loaded_lists_only_filled_decks_in_preset_order() {
+        let decks = Decks::new();
+        decks.apply("P3", "ccccccccccc");
+        decks.apply("P1", ID);
+        decks.apply("P2", "");
+        assert_eq!(
+            decks.loaded(),
+            vec![
+                ("P1".into(), ID.into()),
+                ("P3".into(), "ccccccccccc".into())
+            ]
+        );
+    }
+
+    fn free_port() -> u16 {
+        UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn wait_until(cond: impl Fn() -> bool) -> bool {
+        for _ in 0..100 {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cond()
+    }
+
+    #[test]
+    fn listener_applies_datagrams_and_requests_references() {
+        let fetched = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&fetched);
+        let refs = Arc::new(RefStore::with_fetcher(Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(Features {
+                frames: 0,
+                data: vec![],
+            })
+        })));
+        let decks = Arc::new(Decks::new());
+        let port = free_port();
+        spawn_deck_listener(port, Arc::clone(&decks), Arc::clone(&refs)).unwrap();
+
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let buf = encode_deck_message("P1", ID).unwrap();
+        sender.send_to(&buf, ("127.0.0.1", port)).unwrap();
+
+        assert!(wait_until(
+            || decks.loaded() == vec![("P1".into(), ID.into())]
+        ));
+        assert!(wait_until(|| fetched.load(Ordering::SeqCst) == 1));
+    }
+
+    #[test]
+    fn spawn_fails_when_the_port_is_taken() {
+        let taken = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let result = spawn_deck_listener(port, Arc::new(Decks::new()), Arc::new(RefStore::new()));
+        assert!(result.is_err());
+    }
+}
