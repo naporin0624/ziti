@@ -1,6 +1,7 @@
 use anyhow::Result;
 use clap::Parser;
 use std::io::IsTerminal;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Instant;
 use ziti::cli::Cli;
 use ziti::settings::{Mode, Settings};
@@ -133,8 +134,41 @@ fn run() -> Result<()> {
     dispatch(&Settings::from(&cli))
 }
 
+/// The signal that ended ziti, so the exit status says so even when the main
+/// thread returns first after its `songrec` was killed.
+static EXIT_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+fn exit_on_signal() {
+    let signal = EXIT_SIGNAL.load(Ordering::SeqCst);
+    if signal != 0 {
+        std::process::exit(128 + signal);
+    }
+}
+
+/// Ends ziti on SIGINT/SIGTERM without leaving `songrec` recording the mic.
+#[cfg(unix)]
+fn stop_songrec_on_signals() -> Result<()> {
+    use signal_hook::consts::{SIGINT, SIGTERM};
+    let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM])?;
+    std::thread::spawn(move || {
+        if let Some(signal) = signals.forever().next() {
+            EXIT_SIGNAL.store(signal, Ordering::SeqCst);
+            songrec::SONGREC.shutdown();
+            exit_on_signal();
+        }
+    });
+    Ok(())
+}
+
 fn main() {
-    if let Err(err) = run() {
+    #[cfg(unix)]
+    if let Err(err) = stop_songrec_on_signals() {
+        output::print_error(&format!("could not install signal handlers: {err:#}"));
+    }
+    let result = run();
+    songrec::SONGREC.shutdown();
+    exit_on_signal();
+    if let Err(err) = result {
         output::print_error(&format!("{err:#}"));
         std::process::exit(1);
     }

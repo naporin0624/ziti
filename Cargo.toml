@@ -27,5 +27,8 @@ tempfile = "3"
 cpal = "0.15"
 rubato = "0.16"
 
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.4"
+
 [dev-dependencies]
 rusty-hook = "0.11"
