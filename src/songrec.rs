@@ -1,7 +1,89 @@
 use crate::song::Song;
 use anyhow::{Context, Result};
 use std::io::{BufRead, BufReader};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// Child processes that must not outlive ziti; `shutdown` kills and reaps them.
+pub struct ChildRegistry {
+    inner: Mutex<Registered>,
+}
+
+struct Registered {
+    closed: bool,
+    children: Vec<Child>,
+}
+
+/// The `songrec` processes started by this run of ziti.
+pub static SONGREC: ChildRegistry = ChildRegistry::new();
+
+fn stop(mut child: Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+impl ChildRegistry {
+    pub const fn new() -> Self {
+        Self {
+            inner: Mutex::new(Registered {
+                closed: false,
+                children: Vec::new(),
+            }),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Registered> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Spawns under the lock so a concurrent `shutdown` cannot miss the child.
+    pub fn spawn(&self, command: &mut Command) -> Result<(u32, Option<ChildStdout>)> {
+        let mut inner = self.lock();
+        anyhow::ensure!(!inner.closed, "shutting down");
+        let mut child = command.spawn()?;
+        let stdout = child.stdout.take();
+        let pid = child.id();
+        inner.children.push(child);
+        Ok((pid, stdout))
+    }
+
+    fn take(&self, pid: u32) -> Option<Child> {
+        let mut inner = self.lock();
+        let index = inner.children.iter().position(|c| c.id() == pid)?;
+        Some(inner.children.swap_remove(index))
+    }
+
+    /// Waits for a child that is ending on its own.
+    pub fn reap(&self, pid: u32) {
+        if let Some(mut child) = self.take(pid) {
+            let _ = child.wait();
+        }
+    }
+
+    pub fn kill(&self, pid: u32) {
+        if let Some(child) = self.take(pid) {
+            stop(child);
+        }
+    }
+
+    /// Kills every child and refuses new ones; safe to call more than once.
+    pub fn shutdown(&self) {
+        let children = {
+            let mut inner = self.lock();
+            inner.closed = true;
+            std::mem::take(&mut inner.children)
+        };
+        for child in children {
+            stop(child);
+        }
+    }
+}
+
+impl Default for ChildRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 pub fn parse_song_json(line: &str) -> Option<Song> {
     let value: serde_json::Value = serde_json::from_str(line).ok()?;
@@ -85,14 +167,20 @@ pub fn list_devices() -> Result<()> {
     Ok(())
 }
 
+fn spawn_songrec(args: Vec<String>) -> Result<(u32, Option<ChildStdout>)> {
+    SONGREC
+        .spawn(
+            Command::new("songrec")
+                .args(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        )
+        .context("failed to run `songrec` — is it installed and on PATH?")
+}
+
 pub fn recognize_once(device: Option<&str>, interval: u64) -> Result<Option<Song>> {
-    let mut child = Command::new("songrec")
-        .args(recognize_args("recognize", device, interval))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("failed to run `songrec` — is it installed and on PATH?")?;
-    let stdout = child.stdout.take().expect("stdout was piped");
+    let (pid, stdout) = spawn_songrec(recognize_args("recognize", device, interval))?;
+    let stdout = stdout.expect("stdout was piped");
     let mut song = None;
     for line in BufReader::new(stdout).lines() {
         let line = line?;
@@ -101,8 +189,7 @@ pub fn recognize_once(device: Option<&str>, interval: u64) -> Result<Option<Song
             break;
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    SONGREC.kill(pid);
     Ok(song)
 }
 
@@ -111,20 +198,15 @@ pub fn stream_listen(
     interval: u64,
     on_song: &mut dyn FnMut(Song) -> Result<()>,
 ) -> Result<()> {
-    let mut child = Command::new("songrec")
-        .args(recognize_args("listen", device, interval))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("failed to run `songrec` — is it installed and on PATH?")?;
-    let stdout = child.stdout.take().expect("stdout was piped");
+    let (pid, stdout) = spawn_songrec(recognize_args("listen", device, interval))?;
+    let stdout = stdout.expect("stdout was piped");
     for line in BufReader::new(stdout).lines() {
         let Ok(line) = line else { continue };
         if let Some(song) = parse_song_json(&line) {
             on_song(song)?;
         }
     }
-    let _ = child.wait();
+    SONGREC.reap(pid);
     Ok(())
 }
 
@@ -153,6 +235,48 @@ mod tests {
             "url": "https://www.shazam.com/track/508449286/this-club-is-not-4-u"
         }
     }"#;
+
+    #[cfg(unix)]
+    fn alive(pid: u32) -> bool {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    #[cfg(unix)]
+    fn sleeper() -> Command {
+        let mut command = Command::new("sleep");
+        command.arg("30").stdout(Stdio::null());
+        command
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_kills_every_child_and_refuses_new_ones() {
+        let registry = ChildRegistry::new();
+        let (first, _) = registry.spawn(&mut sleeper()).unwrap();
+        let (second, _) = registry.spawn(&mut sleeper()).unwrap();
+        assert!(alive(first) && alive(second));
+        registry.shutdown();
+        assert!(!alive(first) && !alive(second));
+        registry.shutdown();
+        assert!(registry.spawn(&mut sleeper()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_killed_or_reaped_child_is_forgotten() {
+        let registry = ChildRegistry::new();
+        let (killed, _) = registry.spawn(&mut sleeper()).unwrap();
+        registry.kill(killed);
+        assert!(!alive(killed));
+        let (ended, _) = registry.spawn(&mut Command::new("true")).unwrap();
+        registry.reap(ended);
+        assert!(registry.lock().children.is_empty());
+    }
 
     #[test]
     fn parses_artist_and_title() {

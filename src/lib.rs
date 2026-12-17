@@ -7,3 +7,4 @@ pub mod output;
 pub mod settings;
 pub mod song;
 pub mod songrec;
+pub mod sync;

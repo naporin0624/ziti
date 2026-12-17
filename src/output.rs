@@ -1,4 +1,5 @@
 use crate::format::offset_seconds;
+use crate::osc::SYNC_ADDRESS;
 use crate::song::{Device, Song};
 use chrono::Local;
 use std::io::IsTerminal;
@@ -29,6 +30,50 @@ pub fn sent_float_line(host: &str, port: u16, address: &str, value: f64, dry_run
     } else {
         format!("   \u{2192} \u{2713} OSC udp://{host}:{port} {address} {value}")
     }
+}
+
+pub fn sync_line(
+    host: &str,
+    port: u16,
+    preset: &str,
+    pos: f64,
+    rate: f64,
+    score: f64,
+    dry_run: bool,
+) -> String {
+    let marker = if dry_run {
+        "(dry-run) would send"
+    } else {
+        "\u{2713}"
+    };
+    format!(
+        "   \u{2192} {marker} OSC udp://{host}:{port} {SYNC_ADDRESS} {preset} {pos:.2}s \u{00d7}{rate:.3} score {score:.2}"
+    )
+}
+
+pub fn print_sync(
+    host: &str,
+    port: u16,
+    preset: &str,
+    pos: f64,
+    rate: f64,
+    score: f64,
+    dry_run: bool,
+) {
+    let line = sync_line(host, port, preset, pos, rate, score, dry_run);
+    if dry_run {
+        println!("{}", dim(&line));
+    } else {
+        println!("{}", green(&line));
+    }
+}
+
+pub fn deck_status_line(preset: &str, status: &str) -> String {
+    format!("{preset}: {status}")
+}
+
+pub fn print_deck_status(preset: &str, status: &str) {
+    println!("{}", deck_status_line(preset, status));
 }
 
 pub fn device_lines(devices: &[Device]) -> String {
@@ -91,6 +136,14 @@ pub fn error_line(message: &str) -> String {
 
 pub fn print_error(message: &str) {
     eprintln!("{}", red(&error_line(message)));
+}
+
+pub fn notice_line(message: &str) -> String {
+    format!("\u{2713} {message}")
+}
+
+pub fn print_notice(message: &str) {
+    eprintln!("{}", green(&notice_line(message)));
 }
 
 pub fn print_recognized(song: &Song) {
@@ -184,6 +237,36 @@ mod tests {
         assert!(out.contains("(dry-run)"));
         assert!(out.ends_with("/ziti/offset 88.6"));
         assert!(!out.contains("\u{2713}"));
+    }
+
+    #[test]
+    fn sync_line_shows_deck_position_rate_and_score() {
+        let out = sync_line("127.0.0.1", 9100, "P2", 56.894, 1.0612, 0.4321, false);
+        assert_eq!(
+            out,
+            "   \u{2192} \u{2713} OSC udp://127.0.0.1:9100 /cannelloni/sync P2 56.89s \u{00d7}1.061 score 0.43"
+        );
+    }
+
+    #[test]
+    fn sync_line_dry_run_is_marked() {
+        let out = sync_line("127.0.0.1", 9100, "P2", 56.894, 1.0612, 0.4321, true);
+        assert!(out.contains("(dry-run)"));
+        assert!(!out.contains("\u{2713}"));
+        assert!(out.ends_with("/cannelloni/sync P2 56.89s \u{00d7}1.061 score 0.43"));
+    }
+
+    #[test]
+    fn deck_status_line_prefixes_the_preset() {
+        assert_eq!(
+            deck_status_line("P1", "locked \u{00d7}1.25"),
+            "P1: locked \u{00d7}1.25"
+        );
+    }
+
+    #[test]
+    fn notice_line_has_check_marker() {
+        assert_eq!(notice_line("ok"), "\u{2713} ok");
     }
 
     #[test]

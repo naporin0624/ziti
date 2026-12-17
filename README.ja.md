@@ -211,9 +211,12 @@ SongRec 本家の公式 MSYS2 手順に沿ったものですが、実際の Wind
 ziti --list
 
 # 単発: 1 曲認識して OSC を送ったら終了（曲が見つからなければ非 0 終了）
+ziti -d "<デバイス名/UID>"
+
+# 対話メニュー（端末で引数なしで起動）
 ziti
 
-# 常駐: 新しい曲を認識するたびに送信（直前と同じ曲は送らない）。Ctrl-C で停止
+# 常駐: 新しい曲を認識するたびに送信（同じ曲は 60 秒以内には再送しない）。Ctrl-C で停止
 ziti --watch -d "<デバイス名/UID>"
 
 # 送信せず、送信予定の内容だけ表示
@@ -229,13 +232,20 @@ ziti --osc-host 192.168.1.10 --osc-port 9000 \
 `coreaudio:com.vbaudio.vbcable:XXXXXXXX-...`）。UID はマシンや再インストールで変わるため、
 固定値を控えるより `--list` で都度確認するのが確実です。
 
+設定ファイル `$XDG_CONFIG_HOME/ziti/config.toml`（`XDG_CONFIG_HOME` が未設定なら macOS でも
+`~/.config/ziti/config.toml`）を使うのは対話メニューだけです。対話メニューは端末で `ziti` を
+引数なしで起動したときに開き、保存済みの設定から始めて、実行を選んだときに設定を保存します。
+引数を 1 つでも付けたとき、または標準入力が端末でないときは、設定ファイルを読みも書きもせず、
+すべての設定をフラグとその既定値から決めます。たとえば曲内オフセットの float は、設定ファイルで
+off にしていても、`--no-osc-offset` を付けない限り送ります。
+
 ## オプション
 
 | 引数 | 既定値 | 説明 |
 |------|--------|------|
 | `-l, --list` | — | オーディオデバイス一覧を表示して終了 |
 | `-d, --device <NAME>` | システム既定 | 使用する音声デバイス（songrec の `-d` に渡す） |
-| `--watch` | off | 常駐監視。新しい曲ごとに送信（連続同一はスキップ） |
+| `--watch` | off | 常駐監視。新しい曲を認識するたびに送信（同じ曲は 60 秒に 1 回まで） |
 | `-i, --interval <SEC>` | 10 | Shazam へのリクエスト間隔（songrec の `-i`） |
 | `--format <TMPL>` | `{artist} - {title}` | 送信文字列テンプレート（`{artist}` `{title}` `{offset}` を置換） |
 | `--osc-host <HOST>` | 127.0.0.1 | OSC 送信先ホスト |
@@ -244,6 +254,66 @@ ziti --osc-host 192.168.1.10 --osc-port 9000 \
 | `--osc-offset-address <ADDR>` | /ziti/offset | 曲内オフセット float の OSC アドレスパターン |
 | `--no-osc-offset` | off | 曲内オフセット float を送信しない |
 | `--dry-run` | off | OSC を送信せず内容のみ表示 |
+| `--sync` | off | 録音した音を照合してデッキの再生位置に追従する（下記）。`--watch` と同時に指定できる |
+| `--sync-device <NAME>` | システム既定の入力 | `--sync` の入力デバイス（cpal のデバイス名） |
+| `--deck-listen-port <PORT>` | 9101 | Cannelloni がデッキの動画を知らせる UDP ポート |
+| `--deck-listen-host <ADDR>` | 127.0.0.1 | デッキの知らせを受け取るアドレス（別のマシンから受け取るときは `0.0.0.0`） |
+| `--sync-window <SEC>` | 6 | 毎回照合する直近の音の長さ（0 < 値 ≤ 30） |
+| `--sync-interval <SEC>` | 2 | 照合の間隔（> 0） |
+
+## デッキの位置への追従 (`--sync`)
+
+`--sync` は DJ の音を録音し続け、`--sync-interval` 秒ごとに直近 `--sync-window` 秒を、
+Cannelloni の各デッキの YouTube 動画の音と照合します。そして各デッキが動画のどこを
+どの速さで再生しているかを送ります。`--watch` と同時に使えます（曲の検索は別スレッドで動き、
+どちらかが失敗するとエラーを表示して非 0 で終了します）。`--watch` を付けずに `--sync` だけを
+指定すると同期だけが動き、曲の検索は送りません。
+
+必要なもの: `yt-dlp` と `ffmpeg` が PATH にあること。Linux でビルドするときは
+`libasound2-dev` も必要です。
+
+YouTube が yt-dlp に "Sign in to confirm you're not a bot" と返すことがあります。
+このとき `ziti` は `sync: could not load audio for <videoId>: …` に yt-dlp のエラーを続けて表示します。
+`ziti` は yt-dlp を `--ignore-config` なしで呼ぶので、yt-dlp は自身の設定ファイルを読みます。
+`~/.config/yt-dlp/config` に `--cookies-from-browser chrome`（または `firefox`、`safari` など
+使っているブラウザの名前）を 1 行で書くと、ブラウザの YouTube の cookie を送ります。
+
+Docker イメージではまだ `--sync` を使えません。イメージに `yt-dlp` と `ffmpeg` が入っておらず、
+compose の設定はデッキのポートを公開していません。コンテナ内での `--sync` の録音も未検証です。
+ネイティブで動かしてください。
+
+デッキの知らせは、既定では同じマシンからだけ受け取ります（`--deck-listen-host 127.0.0.1`）。
+別のマシンの Cannelloni から受け取るときは `--deck-listen-host 0.0.0.0` を指定します。
+このとき LAN 上のどのホストも、動画 ID を送るだけで `ziti` に YouTube の音声を取得させられる
+ことに注意してください。
+
+| 向き | アドレス | 引数 |
+|------|----------|------|
+| Cannelloni → ziti (UDP 9101) | `/cannelloni/deck` | `string preset`, `string videoId` |
+| ziti → Cannelloni (既定 127.0.0.1:9100) | `/cannelloni/sync` | `string preset`, `float pos`（動画内の秒）, `float rate`, `float score` |
+
+位置は、続けて 2 回以上 (遅い・速い再生では 3〜4 回) の照合が一致してから送り始め、
+その後は予測に沿うものだけを採ります。予測から外れた照合が続けて 2 回以上
+(遅い・速い再生では 3〜4 回) 互いに一致したときは、飛んだものとして取り直します。
+再生速度は 0.25〜4.0 倍の範囲を探します。確実に追従できるのは 3 倍程度までで、
+4 倍ではロックできないことがあります。
+とても遅い（0.5 倍未満）または速い（2 倍超）再生では一致を多めに確かめるため、ロックまでに数秒長くかかります。試験では位置の誤差は、通常の速さの付近で ±0.02 秒程度、
+0.25〜3 倍で ±0.1 秒程度でした。曲の構成を保ったリミックスには追従し、
+構成を変えた bootleg には追従しません。
+
+動作中は、デッキの状態が変わったときだけ 1 行を表示します。たとえば
+`P1: fetching "<videoId>"`、`P1: reference ready`、`P1: searching`（最初の照合。ロックには少なくとも
+2 回の一致が要ります）、`P1: searching (no match)`（次の照合でも一致しない）、`P1: locked ×1.25`、
+`P1: lost`（ロック中のデッキが 3 回続けて照合で確かめられなかった）です。
+音声を取得できなかったデッキは `P1: reference failed (retrying)` と表示し、
+デッキに動画が載っている間は 60 秒ごとに取得をやり直します。
+動画 ID の形式が正しくないデッキの知らせは無視します。
+
+yt-dlp で取得した音声は照合にだけ使い、キャッシュに残すのは抽出した特徴量だけです
+（保存先は OS のキャッシュディレクトリ配下）。
+
+`--watch` は新しい曲を認識した時点で検索を送ります。ただし同じ曲は 60 秒以内には再送しないため、
+間に一瞬だけ別の曲と誤認識しても（A, X, A）A をもう一度送ることはありません。
 
 ## 出力
 
@@ -278,11 +348,10 @@ float メッセージを 1 つ送ります。
 - `--osc-address` へ送る OSC メッセージは **string 型の引数 1 個**（整形済みの曲名）だけです。
   オフセットは上記の `--osc-offset-address` のアドレスへ float として別メッセージで送ります。
 - `--watch` では送信に失敗しても警告を出して監視を継続します（単発モードは失敗で非 0 終了）。
-- 曲の重複判定は「整形後の文字列」で行うため、`--format` を変えると判定単位も変わります。
+- 60 秒以内の再送を止める判定は「整形後の文字列」で行うため、`--format` を変えると判定単位も変わります。
 - `--format` の `{offset}` は曲内位置（秒、小数 1 桁。例 `88.6`）に置換されます。Shazam が
-  位置を返さなかった場合は空文字列になります。重複判定は整形後の文字列で行うため、
-  `{offset}` を含むフォーマットでは同じ曲でも認識のたびに更新されたオフセット付きで
-  再送されます（動く現在位置として使うなら意図どおりですが、重複抑制は実質無効になります）。
+  位置を返さなかった場合は空文字列になります。再送の判定は整形後の文字列で行うため、
+  `{offset}` を含むフォーマットでは同じ文字列になることがほとんどなく、戻ってきた曲も止めずに送ります。
 - songrec 自身の stderr ログは抑制され、表示されるのは `ziti` の出力だけです。
 
 ## 開発
@@ -296,6 +365,29 @@ cargo clippy --all-targets -- -D warnings    # lint
 git hook は [rusty-hook](https://github.com/swellaby/rusty-hook) で担保しています
 （`.rusty-hook.toml`）。pre-commit で `fmt --check` + `clippy -D warnings`、pre-push で
 `cargo test` が自動実行されます。
+
+### `--sync` を実機で確かめる (macOS)
+
+`tests/sync_device.rs` は `#[ignore]` のテストです。ffmpeg で program ファイルを
+ループバック装置 (VB-Cable など) に流し、その装置を録音する同期ループを 1 デッキで
+30 秒動かして、送った位置と program 自身の時計を並べて表示します。
+
+1. ループバック出力の番号を調べる:
+   `ffmpeg -f lavfi -i anullsrc -t 0.1 -f audiotoolbox -list_devices true -`
+2. 装置の現在のサンプルレートで program ファイルを作る (audiotoolbox は変換しない)。
+   例: 曲の 30 秒目から、ピッチフェーダーのように 1.06 倍にする:
+   `ffmpeg -ss 30 -t 45 -i song.wav -af "asetrate=48000*1.06,aresample=44100" -ac 2 program.wav`
+3. 実行する (ターミナルにマイクの許可が要る):
+
+```sh
+ZITI_SYNC_PROGRAM=program.wav ZITI_SYNC_VIDEO_ID=<videoId> \
+ZITI_SYNC_PROGRAM_START=30 ZITI_SYNC_PROGRAM_RATE=1.06 \
+ZITI_SYNC_OUTPUT_INDEX=<index> ZITI_SYNC_DEVICE=VB-Cable \
+cargo test --release --test sync_device -- --ignored --nocapture
+```
+
+`err` は平均から 100 分の数秒以内に収まるはずです。平均そのものには ffmpeg の
+再生開始の遅れが含まれるので 0 にはなりません。
 
 設計と実装計画は `docs/superpowers/` 配下にあります。
 

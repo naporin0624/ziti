@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Song {
     pub artist: String,
@@ -12,30 +14,29 @@ pub struct Device {
     pub name: String,
 }
 
-/// Suppresses consecutive identical OSC sends. Keyed on the rendered string so
-/// that two distinct tracks collapsing to the same text under the active
-/// `--format` are still treated as one.
-pub struct Deduplicator {
-    last: Option<String>,
+pub const RESEND_AFTER: Duration = Duration::from_secs(60);
+
+/// Sends every newly recognized song at once, but never the same rendered text
+/// twice within `RESEND_AFTER`, so a false match in between (A, X, A) does not
+/// re-send A. Keyed on the rendered string, as that is what reaches the receiver.
+#[derive(Default)]
+pub struct RecentSender {
+    sent: Vec<(String, Instant)>,
 }
 
-impl Deduplicator {
+impl RecentSender {
     pub fn new() -> Self {
-        Deduplicator { last: None }
+        Self::default()
     }
 
-    pub fn is_new(&mut self, key: &str) -> bool {
-        if self.last.as_deref() == Some(key) {
+    pub fn should_send(&mut self, key: &str, now: Instant) -> bool {
+        self.sent
+            .retain(|(_, at)| now.saturating_duration_since(*at) < RESEND_AFTER);
+        if self.sent.iter().any(|(sent, _)| sent == key) {
             return false;
         }
-        self.last = Some(key.to_string());
+        self.sent.push((key.to_string(), now));
         true
-    }
-}
-
-impl Default for Deduplicator {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -43,31 +44,42 @@ impl Default for Deduplicator {
 mod tests {
     use super::*;
 
-    #[test]
-    fn first_key_is_new() {
-        let mut d = Deduplicator::new();
-        assert!(d.is_new("A - B"));
+    fn run(keys: &[(&str, u64)]) -> Vec<bool> {
+        let base = Instant::now();
+        let mut sender = RecentSender::new();
+        keys.iter()
+            .map(|(k, secs)| sender.should_send(k, base + Duration::from_secs(*secs)))
+            .collect()
     }
 
     #[test]
-    fn immediate_repeat_is_not_new() {
-        let mut d = Deduplicator::new();
-        d.is_new("A - B");
-        assert!(!d.is_new("A - B"));
+    fn the_first_recognition_is_sent_immediately() {
+        assert_eq!(run(&[("A", 0)]), vec![true]);
     }
 
     #[test]
-    fn changed_key_is_new_again() {
-        let mut d = Deduplicator::new();
-        d.is_new("A - B");
-        assert!(d.is_new("C - D"));
+    fn a_song_returning_within_a_minute_is_not_resent() {
+        assert_eq!(
+            run(&[("A", 0), ("X", 10), ("A", 20)]),
+            vec![true, true, false]
+        );
     }
 
     #[test]
-    fn same_key_after_change_is_new() {
-        let mut d = Deduplicator::new();
-        d.is_new("A - B");
-        d.is_new("C - D");
-        assert!(d.is_new("A - B"));
+    fn a_song_is_sent_again_after_a_minute() {
+        assert_eq!(run(&[("A", 0), ("A", 61)]), vec![true, true]);
+    }
+
+    #[test]
+    fn different_songs_are_each_sent() {
+        assert_eq!(run(&[("A", 0), ("B", 10)]), vec![true, true]);
+    }
+
+    #[test]
+    fn a_suppressed_sighting_does_not_extend_the_window() {
+        assert_eq!(
+            run(&[("A", 0), ("X", 10), ("A", 50), ("A", 61)]),
+            vec![true, true, false, true]
+        );
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "ziti"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Recognize the playing song via songrec and forward it as an OSC string"
 
@@ -21,6 +21,14 @@ toml = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 anyhow = "1"
 dialoguer = "0.11"
+rustfft = "6"
+dirs = "5"
+tempfile = "3"
+cpal = "0.15"
+rubato = "0.16"
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.4"
 
 [dev-dependencies]
 rusty-hook = "0.11"
