@@ -218,6 +218,9 @@ ziti --list
 
 # One-shot: recognize a single song, send OSC, exit
 # (exits non-zero if nothing is recognized)
+ziti -d "<device name / UID>"
+
+# Interactive menu (no arguments, in a terminal)
 ziti
 
 # Watch: send each newly recognized song; the same song is not resent within 60 s.
@@ -236,6 +239,15 @@ ziti --osc-host 192.168.1.10 --osc-port 9000 \
 Pick a device name from the `--list` output (macOS + VB-Cable example:
 `coreaudio:com.vbaudio.vbcable:XXXXXXXX-...`). UIDs change per machine and on
 reinstall, so checking `--list` each time is more robust than hardcoding one.
+
+The config file `$XDG_CONFIG_HOME/ziti/config.toml` (`~/.config/ziti/config.toml`
+when `XDG_CONFIG_HOME` is unset, on macOS too) is used only by the interactive
+menu, which opens when `ziti` runs with no arguments on a terminal: the menu
+starts from the saved settings and saves them again when you choose to run.
+With any argument, or when stdin is not a terminal, the config file is neither
+read nor written; every setting comes from the flags and their defaults. In
+particular the offset float is sent unless `--no-osc-offset` is passed, even if
+the config file turns it off.
 
 ## Options
 
