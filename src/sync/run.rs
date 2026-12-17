@@ -2,7 +2,7 @@ use super::align::{Located, MatcherCache};
 use super::capture::{lock_ring, mono_now, open_input, Ring, RING_SECS};
 use super::decks::{spawn_deck_listener, Decks};
 use super::features::{features, Features};
-use super::reference::RefStore;
+use super::reference::{RefLookup, RefStore};
 use super::status::{describe, DeckStatus, StatusLine, Tick};
 use super::tracker::{Observation, Tracker, Verdict};
 use crate::{osc, output};
@@ -148,7 +148,7 @@ fn tick_of(verdict: Verdict) -> Tick {
 
 pub fn sync_tick(
     decks: &[(String, String)],
-    refs_get: impl Fn(&str) -> Option<Arc<Features>>,
+    refs_lookup: impl Fn(&str) -> RefLookup,
     query: &Features,
     query_start: f64,
     trackers: &mut DeckTrackers,
@@ -158,13 +158,15 @@ pub fn sync_tick(
     let mut outcome = TickOutcome::default();
     for (preset, video_id) in decks {
         let entry = trackers.entry(preset, video_id);
-        let verdict = refs_get(video_id).map(|reference| {
-            entry.tracker.observe(Observation {
+        let verdict = match refs_lookup(video_id) {
+            RefLookup::Ready(reference) => Ok(entry.tracker.observe(Observation {
                 located: locate(&reference, query),
                 query_start,
-            })
-        });
-        let tick = verdict.map_or(Tick::NoReference, tick_of);
+            })),
+            RefLookup::Pending => Err(Tick::NoReference),
+            RefLookup::Failed => Err(Tick::ReferenceFailed),
+        };
+        let tick = verdict.map_or_else(|tick| tick, tick_of);
         outcome
             .lines
             .extend(entry.status.observe(tick).into_iter().map(|line| DeckLine {
@@ -172,7 +174,7 @@ pub fn sync_tick(
                 video_id: video_id.clone(),
                 line,
             }));
-        if let Some(located) = verdict.and_then(Verdict::located) {
+        if let Some(located) = verdict.ok().and_then(Verdict::located) {
             outcome.sends.push(SyncSend {
                 preset: preset.clone(),
                 located,
@@ -228,6 +230,13 @@ struct TickState {
     stale_watch: StaleWatch,
 }
 
+/// Retries failed fetches every RETRY_AFTER even if the deck is never announced again.
+fn request_references(refs: &RefStore, loaded: &[(String, String)]) {
+    for (_, video_id) in loaded {
+        refs.request(video_id);
+    }
+}
+
 fn run_tick(
     cfg: &SyncSettings,
     decks: &Decks,
@@ -236,6 +245,7 @@ fn run_tick(
     state: &mut TickState,
 ) {
     let loaded = decks.loaded();
+    request_references(refs, &loaded);
     let (snapshot, end_time) = {
         let guard = lock_ring(ring);
         (guard.last(cfg.window), guard.end_time())
@@ -251,7 +261,7 @@ fn run_tick(
     let matchers = &mut state.matchers;
     let outcome = sync_tick(
         &loaded,
-        |id| refs.get(id),
+        |id| refs.lookup(id),
         &query,
         query_start,
         &mut state.trackers,
@@ -298,6 +308,8 @@ pub fn run_sync_while(cfg: &SyncSettings, mut keep_running: impl FnMut() -> bool
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
 
     fn located(pos: f64) -> Located {
         Located {
@@ -326,6 +338,63 @@ mod tests {
         (preset.to_string(), video.to_string())
     }
 
+    fn ready(frames: usize) -> RefLookup {
+        RefLookup::Ready(reference(frames))
+    }
+
+    #[test]
+    fn each_tick_retries_a_failed_reference_without_a_new_announcement() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let offset = Arc::new(Mutex::new(Duration::ZERO));
+        let base = Instant::now();
+        let clock_offset = Arc::clone(&offset);
+        let refs = RefStore::with_fetcher_and_clock(
+            Arc::new(move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                anyhow::bail!("boom")
+            }),
+            Arc::new(move || base + *clock_offset.lock().unwrap()),
+        );
+        let decks = [deck("P1", "NDCTFWmI1Bw")];
+        let failed = || matches!(refs.lookup("NDCTFWmI1Bw"), RefLookup::Failed);
+        request_references(&refs, &decks);
+        for _ in 0..100 {
+            if failed() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(failed());
+        request_references(&refs, &decks);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        *offset.lock().unwrap() = Duration::from_secs(61);
+        request_references(&refs, &decks);
+        for _ in 0..100 {
+            if calls.load(Ordering::SeqCst) == 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn tick_reports_a_failed_reference() {
+        let decks = [deck("P1", "aaa")];
+        let mut trackers = DeckTrackers::new();
+        let outcome = sync_tick(
+            &decks,
+            |_| RefLookup::Failed,
+            &query(),
+            0.0,
+            &mut trackers,
+            |_, _| Some(located(30.0)),
+        );
+        assert_eq!(lines_of(&outcome), [("P1", StatusLine::ReferenceFailed)]);
+        assert!(outcome.sends.is_empty());
+    }
+
     #[test]
     fn corrected_pos_advances_by_elapsed_times_rate() {
         let found = Located {
@@ -341,7 +410,13 @@ mod tests {
     #[test]
     fn tick_skips_decks_without_reference_and_locates_the_rest() {
         let decks = [deck("P1", "aaa"), deck("P2", "bbb")];
-        let refs = |id: &str| (id == "bbb").then(|| reference(7));
+        let refs = |id: &str| {
+            if id == "bbb" {
+                ready(7)
+            } else {
+                RefLookup::Pending
+            }
+        };
         let seen = RefCell::new(Vec::new());
         let locate = |r: &Arc<Features>, _q: &Features| {
             seen.borrow_mut().push(r.frames);
@@ -355,7 +430,7 @@ mod tests {
     #[test]
     fn tick_sends_only_on_accept() {
         let decks = [deck("P1", "aaa")];
-        let refs = |_: &str| Some(reference(7));
+        let refs = |_: &str| ready(7);
         let mut trackers = DeckTrackers::new();
         let first = sync_tick(&decks, refs, &query(), 10.0, &mut trackers, |_, _| {
             Some(located(30.0))
@@ -387,7 +462,13 @@ mod tests {
     #[test]
     fn tick_reports_status_changes_per_deck() {
         let decks = [deck("P1", "aaa"), deck("P2", "bbb")];
-        let refs = |id: &str| (id == "bbb").then(|| reference(7));
+        let refs = |id: &str| {
+            if id == "bbb" {
+                ready(7)
+            } else {
+                RefLookup::Pending
+            }
+        };
         let mut trackers = DeckTrackers::new();
         let mut tick = |at: f64, pos: f64| {
             sync_tick(&decks, refs, &query(), at, &mut trackers, |_, _| {
@@ -415,7 +496,7 @@ mod tests {
     #[test]
     fn a_new_video_restarts_the_deck_status() {
         let mut trackers = DeckTrackers::new();
-        let refs = |_: &str| Some(reference(7));
+        let refs = |_: &str| ready(7);
         sync_tick(
             &[deck("P1", "aaa")],
             refs,

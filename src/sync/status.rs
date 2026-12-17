@@ -4,6 +4,7 @@ pub const LOST_AFTER_MISSES: u8 = 3;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Tick {
     NoReference,
+    ReferenceFailed,
     Rejected,
     Accepted { rate: f64 },
     Locked { rate: f64 },
@@ -12,6 +13,7 @@ pub enum Tick {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum StatusLine {
     Fetching,
+    ReferenceFailed,
     ReferenceReady,
     Searching,
     NoMatch,
@@ -24,6 +26,7 @@ enum Phase {
     #[default]
     New,
     Fetching,
+    Failed,
     Ready,
     FirstMiss,
     Searching,
@@ -42,7 +45,13 @@ pub struct DeckStatus {
 fn step_without_reference(phase: Phase, tick: Tick) -> (Phase, Vec<StatusLine>) {
     match (phase, tick) {
         (Phase::New, Tick::NoReference) => (Phase::Fetching, vec![StatusLine::Fetching]),
-        (Phase::Fetching, Tick::NoReference) => (Phase::Fetching, Vec::new()),
+        (Phase::New | Phase::Fetching, Tick::ReferenceFailed) => {
+            (Phase::Failed, vec![StatusLine::ReferenceFailed])
+        }
+        // A failed reference stays reported as failed while its retries run.
+        (Phase::Fetching | Phase::Failed, Tick::NoReference | Tick::ReferenceFailed) => {
+            (phase, Vec::new())
+        }
         _ => {
             let (next, lines) = step(Phase::Ready, tick);
             (next, [vec![StatusLine::ReferenceReady], lines].concat())
@@ -59,7 +68,7 @@ fn step_locked(misses: u8, tick: Tick) -> (Phase, Vec<StatusLine>) {
             Phase::Locked { misses: 0 },
             vec![StatusLine::Locked { rate }],
         ),
-        Tick::NoReference => (Phase::Locked { misses }, Vec::new()),
+        Tick::NoReference | Tick::ReferenceFailed => (Phase::Locked { misses }, Vec::new()),
     }
 }
 
@@ -78,13 +87,13 @@ fn step_unlocked(phase: Phase, tick: Tick) -> (Phase, Vec<StatusLine>) {
             vec![StatusLine::Locked { rate }],
         ),
         Tick::Rejected => step_rejected_unlocked(phase),
-        Tick::NoReference => (phase, Vec::new()),
+        Tick::NoReference | Tick::ReferenceFailed => (phase, Vec::new()),
     }
 }
 
 fn step(phase: Phase, tick: Tick) -> (Phase, Vec<StatusLine>) {
     match phase {
-        Phase::New | Phase::Fetching => step_without_reference(phase, tick),
+        Phase::New | Phase::Fetching | Phase::Failed => step_without_reference(phase, tick),
         Phase::Locked { misses } => step_locked(misses, tick),
         Phase::Ready | Phase::FirstMiss | Phase::Searching | Phase::Lost => {
             step_unlocked(phase, tick)
@@ -103,6 +112,7 @@ impl DeckStatus {
 pub fn describe(line: StatusLine, video_id: &str) -> String {
     match line {
         StatusLine::Fetching => format!("fetching {video_id:?}"),
+        StatusLine::ReferenceFailed => "reference failed (retrying)".to_string(),
         StatusLine::ReferenceReady => "reference ready".to_string(),
         StatusLine::Searching => "searching".to_string(),
         StatusLine::NoMatch => "searching (no match)".to_string(),
@@ -242,6 +252,34 @@ mod tests {
                     vec![L::Locked { rate: 1.1 }],
                 ],
             ),
+            (
+                "a failed fetch is shown once, kept through retries, and cleared when one succeeds",
+                vec![
+                    T::NoReference,
+                    T::ReferenceFailed,
+                    T::ReferenceFailed,
+                    T::NoReference,
+                    T::ReferenceFailed,
+                    T::Rejected,
+                ],
+                vec![
+                    vec![L::Fetching],
+                    vec![L::ReferenceFailed],
+                    NONE,
+                    NONE,
+                    NONE,
+                    vec![L::ReferenceReady, L::Searching],
+                ],
+            ),
+            (
+                "a fetch that failed before the first tick",
+                vec![T::ReferenceFailed, T::NoReference, T::Locked { rate: 1.0 }],
+                vec![
+                    vec![L::ReferenceFailed],
+                    NONE,
+                    vec![L::ReferenceReady, L::Locked { rate: 1.0 }],
+                ],
+            ),
         ];
         for (label, ticks, expected) in cases {
             assert_eq!(run(&ticks), expected, "{label}");
@@ -264,5 +302,9 @@ mod tests {
             "locked \u{00d7}1.25"
         );
         assert_eq!(describe(L::Lost, id), "lost");
+        assert_eq!(
+            describe(L::ReferenceFailed, id),
+            "reference failed (retrying)"
+        );
     }
 }

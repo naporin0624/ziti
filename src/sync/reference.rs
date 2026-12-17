@@ -19,6 +19,13 @@ pub enum RefState {
     Failed { at: Instant },
 }
 
+/// What the sync loop can do with a deck's reference right now.
+pub enum RefLookup {
+    Pending,
+    Failed,
+    Ready(Arc<Features>),
+}
+
 type Fetcher = dyn Fn(&str) -> Result<Features> + Send + Sync;
 type Clock = dyn Fn() -> Instant + Send + Sync;
 
@@ -287,10 +294,18 @@ impl RefStore {
         self.spawn_fetch(video_id.to_string());
     }
 
+    pub fn lookup(&self, video_id: &str) -> RefLookup {
+        match lock(&self.states).get(video_id) {
+            Some(RefState::Ready(features)) => RefLookup::Ready(Arc::clone(features)),
+            Some(RefState::Failed { .. }) => RefLookup::Failed,
+            Some(RefState::Loading) | None => RefLookup::Pending,
+        }
+    }
+
     pub fn get(&self, video_id: &str) -> Option<Arc<Features>> {
-        match lock(&self.states).get(video_id)? {
-            RefState::Ready(features) => Some(Arc::clone(features)),
-            RefState::Loading | RefState::Failed { .. } => None,
+        match self.lookup(video_id) {
+            RefLookup::Ready(features) => Some(features),
+            RefLookup::Pending | RefLookup::Failed => None,
         }
     }
 
@@ -528,6 +543,31 @@ mod tests {
         *offset.lock().unwrap() = Duration::from_secs(61);
         store.request(ID);
         assert!(wait_until(|| calls.load(Ordering::SeqCst) == 2));
+    }
+
+    #[test]
+    fn lookup_tells_a_failed_fetch_from_one_in_flight() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let offset = Arc::new(Mutex::new(Duration::ZERO));
+        let base = Instant::now();
+        let clock_offset = Arc::clone(&offset);
+        let store = RefStore::with_fetcher_and_clock(
+            Arc::new(move |_| match counter.fetch_add(1, Ordering::SeqCst) {
+                0 => bail!("boom"),
+                _ => Ok(sample_features()),
+            }),
+            Arc::new(move || base + *clock_offset.lock().unwrap()),
+        );
+        assert!(matches!(store.lookup(ID), RefLookup::Pending));
+        store.request(ID);
+        assert!(wait_until(|| matches!(store.lookup(ID), RefLookup::Failed)));
+        *offset.lock().unwrap() = RETRY_AFTER;
+        store.request(ID);
+        assert!(wait_until(|| matches!(
+            store.lookup(ID),
+            RefLookup::Ready(_)
+        )));
     }
 
     #[test]
