@@ -272,6 +272,13 @@ search is sent.
 Requirements: `yt-dlp` and `ffmpeg` on `PATH`. Building on Linux also needs
 `libasound2-dev`.
 
+YouTube may answer yt-dlp with "Sign in to confirm you're not a bot". `ziti`
+then prints `sync: could not load audio for <videoId>: …` with yt-dlp's error.
+`ziti` runs yt-dlp without `--ignore-config`, so yt-dlp reads its own config
+file: put `--cookies-from-browser chrome` (or your browser's name, e.g.
+`firefox` or `safari`) on its own line in `~/.config/yt-dlp/config` to send the
+browser's YouTube cookies.
+
 `--sync` is not supported in the Docker image yet: the image has neither
 `yt-dlp` nor `ffmpeg`, the compose setup does not publish the deck port, and
 recording for `--sync` inside the container is untested. Run it natively.

@@ -262,6 +262,12 @@ Cannelloni の各デッキの YouTube 動画の音と照合します。そして
 必要なもの: `yt-dlp` と `ffmpeg` が PATH にあること。Linux でビルドするときは
 `libasound2-dev` も必要です。
 
+YouTube が yt-dlp に "Sign in to confirm you're not a bot" と返すことがあります。
+このとき `ziti` は `sync: could not load audio for <videoId>: …` に yt-dlp のエラーを続けて表示します。
+`ziti` は yt-dlp を `--ignore-config` なしで呼ぶので、yt-dlp は自身の設定ファイルを読みます。
+`~/.config/yt-dlp/config` に `--cookies-from-browser chrome`（または `firefox`、`safari` など
+使っているブラウザの名前）を 1 行で書くと、ブラウザの YouTube の cookie を送ります。
+
 Docker イメージではまだ `--sync` を使えません。イメージに `yt-dlp` と `ffmpeg` が入っておらず、
 compose の設定はデッキのポートを公開していません。コンテナ内での `--sync` の録音も未検証です。
 ネイティブで動かしてください。
