@@ -1,7 +1,10 @@
 use clap::Parser;
 
 #[derive(Parser, Debug)]
-#[command(about = "Recognize the playing song via songrec and send it as an OSC string")]
+#[command(
+    version,
+    about = "Recognize the playing song via songrec and send it as an OSC string"
+)]
 pub struct Cli {
     /// List available audio devices and exit
     #[arg(short = 'l', long)]
@@ -145,6 +148,15 @@ mod tests {
         assert_eq!(cli.deck_listen_host, "0.0.0.0");
         assert_eq!(cli.sync_window, 8.0);
         assert_eq!(cli.sync_interval, 1.5);
+    }
+
+    #[test]
+    fn version_flag_prints_package_version() {
+        use clap::error::ErrorKind;
+        let err = Cli::try_parse_from(["ziti", "--version"]).unwrap_err();
+        let expected = concat!("ziti ", env!("CARGO_PKG_VERSION"), "\n");
+        assert_eq!(err.kind(), ErrorKind::DisplayVersion);
+        assert_eq!(err.to_string(), expected);
     }
 
     #[test]

@@ -254,6 +254,7 @@ the config file turns it off.
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-l, --list` | — | List audio devices and exit |
+| `-V, --version` | — | Print the version and exit |
 | `-d, --device <NAME>` | system default | Audio device to use (passed to songrec `-d`) |
 | `--watch` | off | Keep listening; send each newly recognized song (the same song at most once per 60 s) |
 | `-i, --interval <SEC>` | 10 | Seconds between Shazam requests (songrec `-i`) |
